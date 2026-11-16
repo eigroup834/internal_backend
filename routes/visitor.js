@@ -19,6 +19,10 @@ router.get('/report-preview',               ctrl.getReportPreview);
 router.get('/dashboard',                        requireLevel(ANALYTICS), ctrl.getDashboard);
 router.get('/analytics',                        requireLevel(ANALYTICS), ctrl.getAnalytics);
 
+router.get('/events', requireLevel([1, 2, 5, 6]), extCtrl.events);
+
+router.get('/batch-events', requireLevel(CREATE), extCtrl.events);
+
 router.post('/batches',                         requireLevel(CREATE), ctrl.createBatch);
 router.post('/batches/upload',                  requireLevel(CREATE), uploadExcel, ctrl.uploadBatch);
 router.get('/batches/mine',                     requireLevel(CREATE), ctrl.getMyCreatedBatches);
@@ -52,6 +56,7 @@ router.post('/fintech-delegates/sync', requireLevel(MANAGE), async (req, res) =>
 });
 
 router.get('/external-leads',                    requireLevel(VIEW), extCtrl.list);
+router.get('/external-leads/events', requireLevel(VIEW), extCtrl.events);
 router.get('/external-leads/designations',       requireLevel(VIEW), extCtrl.designations);
 router.post('/external-leads/assign',            requireLevel(MANAGE), extCtrl.assign);
 router.patch('/external-leads/:id/reclassify',   requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.reclassify);

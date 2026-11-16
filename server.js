@@ -16,9 +16,14 @@ const offlineDataRoutes = require('./routes/offlineData');
 const requestTiming = require('./middleware/requestTiming');
 
 // require('./jobs/duplicateCheckJob');
-require('./jobs/postShowSyncJob');
-require('./jobs/visitorRegSyncJob');
-require('./jobs/fintechDelegateSyncJob');
+// Allow local route checks and staged event setup without starting background imports.
+if (process.env.DISABLE_BACKGROUND_SYNCS !== '1') {
+  require('./jobs/postShowSyncJob');
+  require('./jobs/visitorRegSyncJob');
+  require('./jobs/fintechDelegateSyncJob');
+} else {
+  console.log('Background imports disabled for this server process.');
+}
 
 const app = express();
 

@@ -68,8 +68,9 @@ exports.list = async (req, res) => {
     const request = pool.request();
 
     const baseFilters = ['l.PUSHED_BATCH_CODE IS NULL'];
-    baseFilters.push(req.leadCollection === 'fintech' ? "l.SOURCE_NAME = 'FINTECH_DELEGATE'" : "l.SOURCE_NAME <> 'FINTECH_DELEGATE'");
+    if (req.leadCollection === 'fintech') baseFilters.push("l.SOURCE_NAME = 'FINTECH_DELEGATE'");
     scopeToMember(req, request, baseFilters);
+    filterEvent(req, request, baseFilters);
     if (search) {
       request.input('search', sql.NVarChar, `%${search}%`);
       baseFilters.push('(l.NAME LIKE @search OR l.COMPANY LIKE @search OR l.EMAIL LIKE @search OR l.MOBILE LIKE @search)');
@@ -116,7 +117,7 @@ exports.list = async (req, res) => {
     const q = `
       SELECT
         l.LEAD_ID, l.SOURCE_NAME, l.CATEGORY, l.NAME, l.DESIGNATION, l.DEPARTMENT, l.COMPANY,
-        l.EMAIL, l.MOBILE, l.INDUSTRY, l.CITY, l.EVENT_NAME, l.REGISTERED_DATE,
+        l.EMAIL, l.MOBILE, l.INDUSTRY, l.CITY, l.EVENT_ID, l.EVENT_NAME, l.REGISTERED_DATE,
         CASE WHEN l.SOURCE_NAME = 'EXHIBITOR_TURNED_VISITOR'
           THEN COALESCE(JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.assignedPersonName'),
             JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.assignedpersonname'))
@@ -185,8 +186,9 @@ exports.designations = async (req, res) => {
       'l.PUSHED_BATCH_CODE IS NULL',
       "l.DESIGNATION IS NOT NULL AND LTRIM(RTRIM(l.DESIGNATION)) <> ''",
     ];
-    filters.push(req.leadCollection === 'fintech' ? "l.SOURCE_NAME = 'FINTECH_DELEGATE'" : "l.SOURCE_NAME <> 'FINTECH_DELEGATE'");
+    if (req.leadCollection === 'fintech') filters.push("l.SOURCE_NAME = 'FINTECH_DELEGATE'");
     scopeToMember(req, request, filters);
+    filterEvent(req, request, filters);
 
     const result = await request.query(`
       SELECT LTRIM(RTRIM(l.DESIGNATION)) AS DESIGNATION, COUNT(*) AS n
@@ -236,7 +238,7 @@ exports.assign = async (req, res) => {
           UPDATED_DATE          = GETDATE()
       WHERE LEAD_ID IN (${idParams.join(',')})
         AND PUSHED_BATCH_CODE IS NULL
-        AND ${req.leadCollection === 'fintech' ? "SOURCE_NAME = 'FINTECH_DELEGATE'" : "SOURCE_NAME <> 'FINTECH_DELEGATE'"};
+        ${req.leadCollection === 'fintech' ? "AND SOURCE_NAME = 'FINTECH_DELEGATE'" : ''};
 
       SELECT @@ROWCOUNT AS updated;
     `);
@@ -438,5 +440,27 @@ exports.requireLeadAccess = async (req, res, next) => {
   } catch (err) {
     console.error('externalLeads.requireLeadAccess error:', err);
     res.status(500).json({ error: 'Server error' });
+  }
+};
+
+function filterEvent(req, request, filters) {
+  if (!req.query.eventId || req.leadCollection === 'fintech') return;
+  request.input('eventId', sql.VarChar(100), String(req.query.eventId));
+  filters.push('l.EVENT_ID = @eventId');
+}
+
+exports.events = async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    const result = await pool.request().query(`
+      SELECT EVENT_ID, EVENT_NAME, EDITION_YEAR
+      FROM dbo.VISITOR_EVENT_LIST
+      WHERE ACTIVE = 1
+      ORDER BY EDITION_YEAR DESC, EVENT_NAME, EVENT_ID
+    `);
+    res.json(result.recordset);
+  } catch (err) {
+    console.error('externalLeads.events error:', err.message);
+    res.status(500).json({ error: 'Unable to load active integration events' });
   }
 };

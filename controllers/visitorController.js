@@ -143,6 +143,15 @@ function createTtlCache(ttlMs) {
   };
 }
 
+function bindVisitorEvent(req, request) {
+  const eventId = String(req.query.eventId || '').trim();
+  if (eventId) request.input('visitorEventId', sql.VarChar(100), eventId);
+  return Boolean(eventId);
+}
+function batchEventScope(alias) {
+  return alias + '.BATCH_CODE IN (SELECT BATCH_CODE FROM dbo.[' + TABLES.VISITOR_BATCH + '] WHERE EVENT_ID = @visitorEventId)';
+}
+
 exports.getReportPreview = async (req, res) => {
   try {
     const pool = await poolPromise;
@@ -190,10 +199,25 @@ exports.getReportPreview = async (req, res) => {
   }
 };
 
+async function validateBatchEvent(pool, eventId, res) {
+  if (typeof eventId !== 'string' || !eventId.trim() || eventId.trim().length > 100) {
+    res.status(400).json({ error: 'Please select an event for this batch' });
+    return false;
+  }
+  const result = await pool.request()
+    .input('eventId', sql.VarChar(100), eventId.trim())
+    .query('SELECT EVENT_ID FROM dbo.VISITOR_EVENT_LIST WHERE EVENT_ID = @eventId AND ACTIVE = 1');
+  if (!result.recordset.length) {
+    res.status(400).json({ error: 'Selected event does not exist or is inactive' });
+    return false;
+  }
+  return true;
+}
+
 exports.createBatch = async (req, res) => {
   try {
     const {
-      batchName, batchYear, notes, assignedTo,
+      batchName, batchYear, notes, assignedTo, eventId,
       exhName, attendee, event, exhType,
       industries, segments, dateFrom, dateTo,
     } = req.body;
@@ -203,6 +227,8 @@ exports.createBatch = async (req, res) => {
     }
 
     const pool = await poolPromise;
+
+    if (!await validateBatchEvent(pool, eventId, res)) return;
 
     const ACTIVE_CONTACT_CAP = 200000;
     const capCheck = await pool.request().query(`
@@ -227,6 +253,7 @@ exports.createBatch = async (req, res) => {
       request
     );
 
+    request.input('eventId', sql.VarChar(100), eventId.trim());
     request.input('batchName', sql.NVarChar(200), batchName);
     request.input('batchYear', sql.Int, parseInt(batchYear));
     request.input('remarks', sql.NVarChar(1000), notes || null);
@@ -237,9 +264,9 @@ exports.createBatch = async (req, res) => {
       DECLARE @batchCode VARCHAR(100) = CONVERT(VARCHAR(36), NEWID());
 
       INSERT INTO dbo.[${TABLES.VISITOR_BATCH}]
-        (BATCH_CODE, BATCH_NAME, BATCH_YEAR, REMARKS, STATUS, USER_CODE, TOTAL_CONTACTS, CREATED_DATE)
+        (BATCH_CODE, BATCH_NAME, BATCH_YEAR, EVENT_ID, REMARKS, STATUS, USER_CODE, TOTAL_CONTACTS, CREATED_DATE)
       VALUES
-        (@batchCode, @batchName, @batchYear, @remarks, 'Y', @userCode, 0, GETDATE());
+        (@batchCode, @batchName, @batchYear, @eventId, @remarks, 'Y', @userCode, 0, GETDATE());
 
       INSERT INTO dbo.[${TABLES.VISITOR_BATCH_CONTACT}]
         (CONTACT_CODE, BATCH_CODE, PERSON_CODE, COMPANY_CODE, STATUS, CREATED_DATE)
@@ -337,10 +364,11 @@ exports.uploadBatch = async (req, res) => {
 
   const uploadTable = `##Upload_${crypto.randomBytes(8).toString('hex')}`;
   try {
-    const { batchName, notes } = req.body;
+    const { batchName, notes, eventId } = req.body;
     if (!batchName || !batchName.trim()) {
       return res.status(400).json({ error: 'Batch name is required' });
     }
+    if (!await validateBatchEvent(pool, eventId, res)) return;
     if (!req.file) {
       return res.status(400).json({ error: 'An Excel file is required' });
     }
@@ -369,6 +397,7 @@ exports.uploadBatch = async (req, res) => {
     }
 
     const finalReq = new sql.Request(transaction);
+    finalReq.input('eventId', sql.VarChar(100), eventId.trim());
     finalReq.input('batchName', sql.NVarChar(200), batchName.trim());
     finalReq.input('batchYear', sql.Int, new Date().getFullYear());
     finalReq.input('remarks', sql.NVarChar(1000), notes || null);
@@ -414,9 +443,9 @@ exports.uploadBatch = async (req, res) => {
       IF @eligibleCount > 0 AND @dryRun = 0
       BEGIN
         INSERT INTO dbo.[${TABLES.VISITOR_BATCH}]
-          (BATCH_CODE, BATCH_NAME, BATCH_YEAR, REMARKS, STATUS, USER_CODE, TOTAL_CONTACTS, CREATED_DATE)
+          (BATCH_CODE, BATCH_NAME, BATCH_YEAR, EVENT_ID, REMARKS, STATUS, USER_CODE, TOTAL_CONTACTS, CREATED_DATE)
         VALUES
-          (@batchCode, @batchName, @batchYear, @remarks, 'Y', @userCode, @eligibleCount, GETDATE());
+          (@batchCode, @batchName, @batchYear, @eventId, @remarks, 'Y', @userCode, @eligibleCount, GETDATE());
 
         INSERT INTO dbo.[${TABLES.VISITOR_BATCH_CONTACT}]
           (CONTACT_CODE, BATCH_CODE, PERSON_CODE, COMPANY_CODE, STATUS, CREATED_DATE)
@@ -522,19 +551,22 @@ exports.getMyCreatedBatches = async (req, res) => {
 
     const pool = await poolPromise;
     const request = pool.request();
+    const hasEvent = bindVisitorEvent(req, request);
     request.input('me', sql.VarChar(100), req.user?.user_code || '');
 
     const q = `
       SELECT b.BATCH_CODE AS BATCH_ID, b.BATCH_NAME, b.REMARKS, b.BATCH_YEAR,
              b.TOTAL_CONTACTS, b.STATUS, b.CREATED_DATE,
-             ROW_NUMBER() OVER (ORDER BY b.CREATED_DATE DESC) AS RowNum
+             b.EVENT_ID, e.EVENT_NAME, e.EDITION_YEAR,
+             ROW_NUMBER() OVER (ORDER BY b.CREATED_DATE DESC, b.BATCH_CODE) AS RowNum
       FROM dbo.[${TABLES.VISITOR_BATCH}] b
-      WHERE b.USER_CODE = @me
+      LEFT JOIN dbo.VISITOR_EVENT_LIST e ON e.EVENT_ID = b.EVENT_ID
+      WHERE b.USER_CODE = @me ${hasEvent ? 'AND b.EVENT_ID = @visitorEventId' : ''}
     `;
 
     const result = await request.query(`
       SELECT * FROM (${q}) x WHERE RowNum BETWEEN ${offset + 1} AND ${offset + limitNum};
-      SELECT COUNT(*) AS total FROM dbo.[${TABLES.VISITOR_BATCH}] WHERE USER_CODE = @me;
+      SELECT COUNT(*) AS total FROM dbo.[${TABLES.VISITOR_BATCH}] WHERE USER_CODE = @me ${hasEvent ? 'AND EVENT_ID = @visitorEventId' : ''};
     `);
 
     res.json({
@@ -562,6 +594,7 @@ exports.getBatches = async (req, res) => {
     if (!isHead) request.input('me', sql.VarChar(100), req.user?.user_code || '');
 
     const where = ["b.STATUS = 'Y'"];
+    if (bindVisitorEvent(req, request)) where.push("b.EVENT_ID = @visitorEventId");
     if (year) { request.input('yr', sql.Int, parseInt(year)); where.push('b.BATCH_YEAR = @yr'); }
     if (search) { request.input('s', sql.NVarChar, `%${search}%`); where.push('b.BATCH_NAME LIKE @s'); }
     if (!isHead) {
@@ -634,7 +667,8 @@ exports.getBatchDetail = async (req, res) => {
     if (!isHead) request.input('me', sql.VarChar(100), req.user?.user_code || '');
 
     const statScope = isHead ? '' : 'AND ASSIGNED_TO_USER_CODE = @me';
-    const memberScope = isHead ? '' : 'AND c.ASSIGNED_TO_USER_CODE = @me';
+    const hasEvent = bindVisitorEvent(req, request);
+    const memberScope = (isHead ? '' : 'AND c.ASSIGNED_TO_USER_CODE = @me') + (hasEvent ? ' AND ' + batchEventScope('c') : '');
 
     const q = `
       WITH Stat AS (
@@ -659,7 +693,7 @@ exports.getBatchDetail = async (req, res) => {
       FROM dbo.[${TABLES.VISITOR_BATCH}] b
       LEFT JOIN dbo.[${TABLES.USER}] u ON u.USER_CODE = b.USER_CODE
       CROSS JOIN Stat
-      WHERE b.BATCH_CODE = @batchId;
+      WHERE b.BATCH_CODE = @batchId ${hasEvent ? 'AND b.EVENT_ID = @visitorEventId' : ''};
 
       SELECT
         c.ASSIGNED_TO_USER_CODE AS ASSIGNED_TO,
@@ -720,6 +754,7 @@ exports.getBatchContacts = async (req, res) => {
 
     request.input('batchId', sql.VarChar(100), batchId);
     const where = ['c.BATCH_CODE = @batchId'];
+    if (bindVisitorEvent(req, request)) where.push(batchEventScope('c'));
 
     const isHead = isVisitorHead(req);
     if (!isHead) {
@@ -928,6 +963,8 @@ exports.getMyContacts = async (req, res) => {
       "c.ASSIGNED_TO_USER_CODE = @uc"
     ];
 
+    const hasEvent = bindVisitorEvent(req, request);
+    if (hasEvent) where.push(batchEventScope('c'));
     if (batchId) {
       request.input("bid", sql.VarChar(100), batchId);
       where.push("c.BATCH_CODE = @bid");
@@ -1065,6 +1102,7 @@ exports.getMyContacts = async (req, res) => {
       WHERE
         c.ASSIGNED_TO_USER_CODE = @uc
         AND b.STATUS = 'Y'
+        ${hasEvent ? 'AND b.EVENT_ID = @visitorEventId' : ''}
       GROUP BY b.BATCH_CODE, b.BATCH_NAME, b.BATCH_YEAR, b.CREATED_DATE, b.REMARKS
       ORDER BY
         b.BATCH_YEAR DESC,
@@ -1104,7 +1142,9 @@ exports.getFollowups = async (req, res) => {
     await ensureContactLeadCategoryColumn(pool);
     const request = pool.request();
 
+    const hasEvent = bindVisitorEvent(req, request);
     const memberWhere = [];
+    if (hasEvent) memberWhere.push(batchEventScope('c'));
     if (!isHead) { request.input('uc', sql.VarChar(100), userCode); memberWhere.push('c.ASSIGNED_TO_USER_CODE = @uc'); }
     else if (member) { request.input('mb', sql.VarChar(100), member); memberWhere.push('c.ASSIGNED_TO_USER_CODE = @mb'); }
     else { memberWhere.push('c.ASSIGNED_TO_USER_CODE IS NOT NULL'); }
@@ -1116,6 +1156,7 @@ exports.getFollowups = async (req, res) => {
     const fuSQL = 'WHERE ' + fuWhere.join(' AND ');
 
     const leadWhere = [];
+    if (hasEvent) leadWhere.push('el.EVENT_ID = @visitorEventId');
     if (!isHead) leadWhere.push('el.ASSIGNED_TO_USER_CODE = @uc');
     else if (member) leadWhere.push('el.ASSIGNED_TO_USER_CODE = @mb');
     else leadWhere.push('el.ASSIGNED_TO_USER_CODE IS NOT NULL');
@@ -1676,10 +1717,11 @@ exports.getAnalytics = async (req, res) => {
     const prevTo = new Date(from.getTime() - 86400000);
     const prevFrom = new Date(prevTo.getTime() - spanMs);
 
-    const cacheKey = JSON.stringify({ m: member, b: batchId || '', y: year || '', g: granularity, allDates: !req.query.from && !req.query.to, f: ymd(from), t: ymd(to) });
+    const cacheKey = JSON.stringify({ event: req.query.eventId || '', m: member, b: batchId || '', y: year || '', g: granularity, allDates: !req.query.from && !req.query.to, f: ymd(from), t: ymd(to) });
     const payload = await analyticsCache(cacheKey, async () => {
       const pool = await poolPromise;
       const request = pool.request();
+      const hasEvent = bindVisitorEvent(req, request);
       if (member) request.input('member', sql.VarChar(100), member);
       if (batchId) batchId.split(',').forEach((id, i) => request.input(`analyticsBatch${i}`, sql.VarChar(100), id));
       if (year) request.input('yr', sql.Int, parseInt(year, 10));
@@ -1689,7 +1731,7 @@ exports.getAnalytics = async (req, res) => {
       request.input('prevTo', sql.Date, ymd(prevTo));
 
       const allDates = !req.query.from && !req.query.to;
-      const scopeC = analyticsScope('c', { batchId, year }) + (member ? ' AND c.ASSIGNED_TO_USER_CODE = @member' : '');
+      const scopeC = analyticsScope('c', { batchId, year }) + (hasEvent ? ' AND ' + batchEventScope('c') : '') + (member ? ' AND c.ASSIGNED_TO_USER_CODE = @member' : '');
       const bucketL = bucketExpr(granularity, 'l.CREATED_DATE');
 
       const q = `
@@ -1746,6 +1788,7 @@ exports.getAnalytics = async (req, res) => {
       FROM dbo.[${TABLES.VISITOR_EXTERNAL_LEAD}] el
       LEFT JOIN #Latest latest ON latest.KIND = 'EXTERNAL' AND latest.CONTACT_CODE = CAST(el.LEAD_ID AS NVARCHAR(100))
       WHERE el.PUSHED_BATCH_CODE IS NULL
+        ${hasEvent ? 'AND el.EVENT_ID = @visitorEventId' : ''}
         ${member ? 'AND el.ASSIGNED_TO_USER_CODE = @member' : ''}
         ${batchId ? 'AND 1 = 0' : ''}
         ${year ? 'AND YEAR(COALESCE(el.REGISTERED_DATE, el.CREATED_DATE)) = @yr' : ''}
@@ -1838,7 +1881,7 @@ exports.getAnalytics = async (req, res) => {
       -- 8. Filter options
       SELECT DISTINCT BATCH_YEAR AS year FROM dbo.[${TABLES.VISITOR_BATCH}] ORDER BY year DESC;
       SELECT BATCH_CODE AS BATCH_ID, BATCH_NAME, BATCH_YEAR
-      FROM dbo.[${TABLES.VISITOR_BATCH}] WHERE STATUS = 'Y'
+      FROM dbo.[${TABLES.VISITOR_BATCH}] WHERE STATUS = 'Y' ${hasEvent ? 'AND EVENT_ID = @visitorEventId' : ''}
       ORDER BY BATCH_YEAR DESC, BATCH_NAME;
 
       -- 10. External source counts, 11. Category totals, 12. Separate outcomes.
@@ -1935,6 +1978,8 @@ exports.getDashboard = async (req, res) => {
 
     const bWhere = ["b.STATUS = 'Y'"];
     const cWhere = ['1=1'];
+    const hasEvent = bindVisitorEvent(req, request);
+    if (hasEvent) { bWhere.push('b.EVENT_ID = @visitorEventId'); cWhere.push(batchEventScope('c')); }
     if (batchId) { request.input('bid', sql.VarChar(100), batchId); bWhere.push('b.BATCH_CODE = @bid'); cWhere.push('c.BATCH_CODE = @bid'); }
     if (year) { request.input('yr', sql.Int, parseInt(year)); bWhere.push('b.BATCH_YEAR = @yr'); cWhere.push(`c.BATCH_CODE IN (SELECT BATCH_CODE FROM dbo.[${TABLES.VISITOR_BATCH}] WHERE BATCH_YEAR = @yr)`); }
     const batchWhereSQL = 'WHERE ' + bWhere.join(' AND ');
@@ -1966,8 +2011,8 @@ exports.getDashboard = async (req, res) => {
         SUM(CASE WHEN c.STATUS = 'DONE'          THEN 1 ELSE 0 END)            AS DONE_COUNT,
         SUM(CASE WHEN c.STATUS = 'CALLBACK'      THEN 1 ELSE 0 END)            AS CALLBACK_COUNT,
         SUM(CASE WHEN c.STATUS = 'NOT_INTERESTED' THEN 1 ELSE 0 END)           AS NOT_INT_COUNT,
-        (SELECT COUNT(*) FROM dbo.[${TABLES.VISITOR_CONTACT_LOG}] l WHERE l.USER_CODE = c.ASSIGNED_TO_USER_CODE) AS LOG_COUNT,
-        (SELECT COUNT(*) FROM dbo.[${TABLES.VISITOR_CONTACT_LOG}] l WHERE l.USER_CODE = c.ASSIGNED_TO_USER_CODE AND CAST(l.CREATED_DATE AS DATE) = CAST(GETDATE() AS DATE)) AS TODAY_LOGS
+        (SELECT COUNT(*) FROM dbo.[${TABLES.VISITOR_CONTACT_LOG}] l WHERE l.USER_CODE = c.ASSIGNED_TO_USER_CODE ${hasEvent ? 'AND l.CONTACT_CODE IN (SELECT ec.CONTACT_CODE FROM dbo.[' + TABLES.VISITOR_BATCH_CONTACT + '] ec WHERE ' + batchEventScope('ec') + ')' : ''}) AS LOG_COUNT,
+        (SELECT COUNT(*) FROM dbo.[${TABLES.VISITOR_CONTACT_LOG}] l WHERE l.USER_CODE = c.ASSIGNED_TO_USER_CODE AND CAST(l.CREATED_DATE AS DATE) = CAST(GETDATE() AS DATE) ${hasEvent ? 'AND l.CONTACT_CODE IN (SELECT ec.CONTACT_CODE FROM dbo.[' + TABLES.VISITOR_BATCH_CONTACT + '] ec WHERE ' + batchEventScope('ec') + ')' : ''}) AS TODAY_LOGS
       FROM dbo.[${TABLES.VISITOR_BATCH_CONTACT}] c
       LEFT JOIN dbo.[${TABLES.USER}] u ON u.USER_CODE = c.ASSIGNED_TO_USER_CODE
       ${contactWhereSQL.replace('1=1', 'c.ASSIGNED_TO_USER_CODE IS NOT NULL')}
@@ -1988,7 +2033,8 @@ exports.getDashboard = async (req, res) => {
       -- 4. Today's activity count
       SELECT COUNT(*) AS today_logs
       FROM dbo.[${TABLES.VISITOR_CONTACT_LOG}]
-      WHERE CAST(CREATED_DATE AS DATE) = CAST(GETDATE() AS DATE);
+      WHERE CAST(CREATED_DATE AS DATE) = CAST(GETDATE() AS DATE)
+        ${hasEvent ? 'AND CONTACT_CODE IN (SELECT ec.CONTACT_CODE FROM dbo.[' + TABLES.VISITOR_BATCH_CONTACT + '] ec WHERE ' + batchEventScope('ec') + ')' : ''};
 
       -- 5. Status breakdown for chart
       SELECT STATUS, COUNT(*) AS cnt
@@ -2068,6 +2114,9 @@ exports.getMyStats = async (req, res) => {
 
     const pool = await poolPromise;
     const request = pool.request();
+    const hasEvent = bindVisitorEvent(req, request);
+    const bcEvent = hasEvent ? 'AND ' + batchEventScope('c') : '';
+    const elEvent = hasEvent ? 'AND el.EVENT_ID = @visitorEventId' : '';
     request.input('me', sql.VarChar(100), userCode);
     if (from && to) {
       request.input('from', sql.DateTime, from);
@@ -2095,7 +2144,7 @@ exports.getMyStats = async (req, res) => {
         SELECT TOP 1 l.STATUS FROM dbo.[${TABLES.VISITOR_CONTACT_LOG}] l
         WHERE l.CONTACT_CODE = c.CONTACT_CODE AND l.STATUS IS NOT NULL ${bcDateFilter} ORDER BY l.CREATED_DATE DESC
       ) LatestLog
-      WHERE c.ASSIGNED_TO_USER_CODE = @me ${bcPeriodScope};
+      WHERE c.ASSIGNED_TO_USER_CODE = @me ${bcPeriodScope} ${bcEvent};
 
       SELECT el.LEAD_ID, LatestLog.STATUS
       INTO #EL
@@ -2104,7 +2153,7 @@ exports.getMyStats = async (req, res) => {
         SELECT TOP 1 ll.STATUS FROM dbo.[${TABLES.VISITOR_EXTERNAL_LEAD_LOG}] ll
         WHERE ll.LEAD_ID = el.LEAD_ID AND ll.STATUS IS NOT NULL ${elDateFilter} ORDER BY ll.CREATED_DATE DESC
       ) LatestLog
-      WHERE el.ASSIGNED_TO_USER_CODE = @me AND el.PUSHED_BATCH_CODE IS NULL ${elPeriodScope};
+      WHERE el.ASSIGNED_TO_USER_CODE = @me AND el.PUSHED_BATCH_CODE IS NULL ${elPeriodScope} ${elEvent};
 
       SELECT
         (SELECT COUNT(*) FROM #BC) AS batchTotal,
@@ -2113,9 +2162,9 @@ exports.getMyStats = async (req, res) => {
         (SELECT COUNT(*) FROM #EL WHERE STATUS IS NOT NULL) AS leadWorked,
         (SELECT COUNT(*) FROM dbo.[${TABLES.VISITOR_BATCH_CONTACT}] c
            INNER JOIN dbo.[${TABLES.VISITOR_BATCH}] b ON b.BATCH_CODE = c.BATCH_CODE
-           WHERE c.ASSIGNED_TO_USER_CODE = @me ${bcAssignedFilter}) AS batchAssigned,
+           WHERE c.ASSIGNED_TO_USER_CODE = @me ${bcAssignedFilter} ${bcEvent}) AS batchAssigned,
         (SELECT COUNT(*) FROM dbo.[${TABLES.VISITOR_EXTERNAL_LEAD}] el
-           WHERE el.ASSIGNED_TO_USER_CODE = @me AND el.PUSHED_BATCH_CODE IS NULL ${elAssignedFilter}) AS leadAssigned;
+           WHERE el.ASSIGNED_TO_USER_CODE = @me AND el.PUSHED_BATCH_CODE IS NULL ${elAssignedFilter} ${elEvent}) AS leadAssigned;
 
       SELECT STATUS, COUNT(*) AS n FROM (
         SELECT STATUS FROM #BC WHERE STATUS IS NOT NULL
