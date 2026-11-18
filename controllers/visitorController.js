@@ -1702,6 +1702,15 @@ const analyticsCache = createTtlCache(60000);
 exports.getAnalytics = async (req, res) => {
   try {
     const { year, member = '' } = req.query;
+    const eventIds = [...new Set((Array.isArray(req.query.eventId) ? req.query.eventId : [req.query.eventId || ''])
+      .flatMap(value => String(value).split(',')).map(value => value.trim()).filter(Boolean))].sort();
+    if (eventIds.length > 100 || eventIds.some(id => id.length > 100)) return res.status(400).json({ error: 'Choose valid events (maximum 100).' });
+    const detail = req.query.detail === '1';
+    if (detail && !String(member).trim()) return res.status(400).json({ error: 'Select a team member.' });
+    const detailPage = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const detailOutcome = String(req.query.outcome || '').slice(0, 50);
+    const detailGroup = String(req.query.group || '').slice(0, 250);
+    const detailSearch = String(req.query.search || '').trim().slice(0, 100);
     const batchId = [...new Set((Array.isArray(req.query.batchId) ? req.query.batchId : [req.query.batchId || ''])
       .flatMap(value => String(value).split(',')).map(value => value.trim()).filter(Boolean))].sort().join(',');
     const granularity = ['day', 'week', 'month'].includes(req.query.granularity) ? req.query.granularity : 'day';
@@ -1717,12 +1726,21 @@ exports.getAnalytics = async (req, res) => {
     const prevTo = new Date(from.getTime() - 86400000);
     const prevFrom = new Date(prevTo.getTime() - spanMs);
 
-    const cacheKey = JSON.stringify({ event: req.query.eventId || '', m: member, b: batchId || '', y: year || '', g: granularity, allDates: !req.query.from && !req.query.to, f: ymd(from), t: ymd(to) });
+    const cacheKey = JSON.stringify({ detail, detailPage, detailOutcome, detailGroup, detailSearch, event: eventIds.join(','), m: member, b: batchId || '', y: year || '', g: granularity, allDates: !req.query.from && !req.query.to, f: ymd(from), t: ymd(to) });
     const payload = await analyticsCache(cacheKey, async () => {
       const pool = await poolPromise;
       const request = pool.request();
-      const hasEvent = bindVisitorEvent(req, request);
+      const hasEvent = eventIds.length > 0;
+      eventIds.forEach((id, i) => request.input(`analyticsEvent${i}`, sql.VarChar(100), id));
+      const eventParams = eventIds.map((_, i) => `@analyticsEvent${i}`).join(',');
+      const eventScope = (alias = '') => `${alias}EVENT_ID IN (${eventParams})`;
       if (member) request.input('member', sql.VarChar(100), member);
+      if (detail) {
+        request.input('detailOffset', sql.Int, (detailPage - 1) * 50);
+        request.input('detailOutcome', sql.VarChar(50), detailOutcome);
+        request.input('detailGroup', sql.NVarChar(250), detailGroup);
+        request.input('detailSearch', sql.NVarChar(100), detailSearch);
+      }
       if (batchId) batchId.split(',').forEach((id, i) => request.input(`analyticsBatch${i}`, sql.VarChar(100), id));
       if (year) request.input('yr', sql.Int, parseInt(year, 10));
       request.input('from', sql.Date, ymd(from));
@@ -1731,7 +1749,7 @@ exports.getAnalytics = async (req, res) => {
       request.input('prevTo', sql.Date, ymd(prevTo));
 
       const allDates = !req.query.from && !req.query.to;
-      const scopeC = analyticsScope('c', { batchId, year }) + (hasEvent ? ' AND ' + batchEventScope('c') : '') + (member ? ' AND c.ASSIGNED_TO_USER_CODE = @member' : '');
+      const scopeC = analyticsScope('c', { batchId, year }) + (hasEvent ? ' AND ' + ('c.BATCH_CODE IN (SELECT BATCH_CODE FROM dbo.[' + TABLES.VISITOR_BATCH + '] WHERE ' + eventScope() + ')') : '') + (member ? ' AND c.ASSIGNED_TO_USER_CODE = @member' : '');
       const bucketL = bucketExpr(granularity, 'l.CREATED_DATE');
 
       const q = `
@@ -1788,7 +1806,7 @@ exports.getAnalytics = async (req, res) => {
       FROM dbo.[${TABLES.VISITOR_EXTERNAL_LEAD}] el
       LEFT JOIN #Latest latest ON latest.KIND = 'EXTERNAL' AND latest.CONTACT_CODE = CAST(el.LEAD_ID AS NVARCHAR(100))
       WHERE el.PUSHED_BATCH_CODE IS NULL
-        ${hasEvent ? 'AND el.EVENT_ID = @visitorEventId' : ''}
+        ${hasEvent ? 'AND ' + eventScope('el.') : ''}
         ${member ? 'AND el.ASSIGNED_TO_USER_CODE = @member' : ''}
         ${batchId ? 'AND 1 = 0' : ''}
         ${year ? 'AND YEAR(COALESCE(el.REGISTERED_DATE, el.CREATED_DATE)) = @yr' : ''}
@@ -1881,7 +1899,7 @@ exports.getAnalytics = async (req, res) => {
       -- 8. Filter options
       SELECT DISTINCT BATCH_YEAR AS year FROM dbo.[${TABLES.VISITOR_BATCH}] ORDER BY year DESC;
       SELECT BATCH_CODE AS BATCH_ID, BATCH_NAME, BATCH_YEAR
-      FROM dbo.[${TABLES.VISITOR_BATCH}] WHERE STATUS = 'Y' ${hasEvent ? 'AND EVENT_ID = @visitorEventId' : ''}
+      FROM dbo.[${TABLES.VISITOR_BATCH}] WHERE STATUS = 'Y' ${hasEvent ? 'AND ' + eventScope() : ''}
       ORDER BY BATCH_YEAR DESC, BATCH_NAME;
 
       -- 10. External source counts, 11. Category totals, 12. Separate outcomes.
@@ -1910,6 +1928,55 @@ exports.getAnalytics = async (req, res) => {
       FROM #A WHERE OUTCOME = 'Interested'
       GROUP BY ASSIGNED_TO_USER_CODE,
         COALESCE(NULLIF(LTRIM(RTRIM(CATEGORY)), ''), 'Uncategorized');
+
+      ${detail ? `
+      SELECT a.*, b.EVENT_ID, ev.EVENT_NAME, ev.EDITION_YEAR, b.BATCH_NAME,
+        CAST('batch:' + a.BATCH_CODE AS NVARCHAR(250)) AS GROUP_KEY,
+        ${SEARCH_PERSON_NAME} AS PERSON_NAME, CD.COMPANY_NAME,
+        CASE WHEN CM.ACTIVE = 0 THEN 'XXXXXXXXXX'
+          WHEN ISJSON(CP.MOBILE) = 1 THEN JSON_VALUE(CP.MOBILE, '$[0].number') END AS MOBILE,
+        CASE WHEN CM.ACTIVE = 0 THEN 'xxxxxx@xxxxx.xxx'
+          WHEN ISJSON(CP.PERSON_EMAIL) = 1 THEN JSON_VALUE(CP.PERSON_EMAIL, '$[0]') END AS EMAIL
+      INTO #Detail
+      FROM #A a
+      JOIN dbo.[${TABLES.VISITOR_BATCH_CONTACT}] c ON a.KIND = 'INTERNAL' AND a.CONTACT_CODE = c.CONTACT_CODE
+      JOIN dbo.[${TABLES.VISITOR_BATCH}] b ON b.BATCH_CODE = a.BATCH_CODE
+      LEFT JOIN dbo.VISITOR_EVENT_LIST ev ON ev.EVENT_ID = b.EVENT_ID
+      ${PERSON_JOINS}
+      UNION ALL
+      SELECT a.*, el.EVENT_ID, COALESCE(ev.EVENT_NAME, el.EVENT_NAME), ev.EDITION_YEAR,
+        CAST(NULL AS NVARCHAR(200)), CAST('external:' + ISNULL(el.EVENT_ID, '') + ':' + a.SOURCE_NAME AS NVARCHAR(250)),
+        el.NAME, el.COMPANY, el.MOBILE, el.EMAIL
+      FROM #A a
+      JOIN dbo.[${TABLES.VISITOR_EXTERNAL_LEAD}] el ON a.KIND = 'EXTERNAL' AND a.CONTACT_CODE = CAST(el.LEAD_ID AS NVARCHAR(100))
+      LEFT JOIN dbo.VISITOR_EVENT_LIST ev ON ev.EVENT_ID = el.EVENT_ID;
+
+      SELECT GROUP_KEY, KIND, EVENT_ID, EVENT_NAME, EDITION_YEAR, BATCH_CODE, BATCH_NAME, SOURCE_NAME,
+        COUNT(*) AS ASSIGNED_COUNT,
+        SUM(CASE WHEN OUTCOME IS NOT NULL THEN 1 ELSE 0 END) AS WORKED_COUNT,
+        SUM(CASE WHEN OUTCOME = 'Interested' THEN 1 ELSE 0 END) AS INTERESTED_COUNT,
+        SUM(CASE WHEN OUTCOME = 'Not_Interested' THEN 1 ELSE 0 END) AS NOT_INT_COUNT,
+        SUM(CASE WHEN OUTCOME = 'No_Answer' THEN 1 ELSE 0 END) AS NO_ANSWER_COUNT,
+        SUM(CASE WHEN OUTCOME = 'Switched_Off' THEN 1 ELSE 0 END) AS SWITCHED_OFF_COUNT,
+        SUM(CASE WHEN OUTCOME = 'Callback_Requested' THEN 1 ELSE 0 END) AS FOLLOWUP_COUNT,
+        SUM(CASE WHEN OUTCOME = 'Wrong_Number' THEN 1 ELSE 0 END) AS WRONG_NUMBER_COUNT,
+        SUM(CASE WHEN OUTCOME IS NULL THEN 1 ELSE 0 END) AS PENDING_COUNT
+      FROM #Detail
+      GROUP BY GROUP_KEY, KIND, EVENT_ID, EVENT_NAME, EDITION_YEAR, BATCH_CODE, BATCH_NAME, SOURCE_NAME
+      ORDER BY EVENT_NAME, KIND, BATCH_NAME, SOURCE_NAME;
+
+      SELECT * INTO #FilteredDetail FROM #Detail
+      WHERE (@detailOutcome = '' OR ISNULL(OUTCOME, 'Pending') = @detailOutcome)
+        AND (@detailGroup = '' OR GROUP_KEY = @detailGroup)
+        AND (@detailSearch = '' OR CHARINDEX(@detailSearch, CONCAT(PERSON_NAME, ' ', COMPANY_NAME, ' ', MOBILE, ' ', EMAIL)) > 0);
+      SELECT KIND, CONTACT_CODE, EVENT_ID, EVENT_NAME, EDITION_YEAR, BATCH_CODE, BATCH_NAME, SOURCE_NAME,
+        PERSON_NAME, COMPANY_NAME, MOBILE, EMAIL, CATEGORY, ISNULL(OUTCOME, 'Pending') AS OUTCOME
+      FROM #FilteredDetail ORDER BY EVENT_NAME, BATCH_NAME, SOURCE_NAME, PERSON_NAME, KIND, CONTACT_CODE
+      OFFSET @detailOffset ROWS FETCH NEXT 50 ROWS ONLY;
+      SELECT COUNT(*) AS total FROM #FilteredDetail;
+      DROP TABLE #FilteredDetail;
+      DROP TABLE #Detail;
+      ` : ''}
       DROP TABLE #MemberCalls;
       DROP TABLE #Latest;
       DROP TABLE #L;
@@ -1938,6 +2005,10 @@ exports.getAnalytics = async (req, res) => {
         return [kind.toLowerCase(), { breakdown, pending: counts.Pending || 0, worked: breakdown.reduce((sum, x) => sum + x.count, 0) }];
       }));
       return {
+        ...(detail ? { memberDetail: {
+          groups: r.recordsets[14], leads: r.recordsets[15], total: r.recordsets[16][0].total,
+          page: detailPage, pageSize: 50,
+        } } : {}),
         sourceCounts: Object.fromEntries(r.recordsets[9].map(x => [x.SOURCE_NAME, x.cnt])),
         sourceAssignmentCounts: Object.fromEntries(r.recordsets[9].map(x => [x.SOURCE_NAME, { total: x.cnt, assigned: x.assigned, unassigned: x.unassigned }])),
         categoryTotals: r.recordsets[10][0],
