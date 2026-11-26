@@ -6,7 +6,7 @@ const crypto = require('crypto');
 
 const VISITOR_HEAD_LEVELS = [2, 5];
 const isVisitorHead = (req) => hasAccessLevel(req.user, VISITOR_HEAD_LEVELS);
-const INTERNAL_LEAD_CATEGORIES = ['VISITOR', 'DELEGATE', 'BUYER', 'OTHER', 'INVALID'];
+const INTERNAL_LEAD_CATEGORIES = ['VISITOR', 'DELEGATE', 'BUYER', 'SPEAKER', 'SPONSOR'];
 let contactLeadCategorySchemaPromise;
 
 function ensureContactLeadCategoryColumn(pool) {
@@ -1706,7 +1706,8 @@ exports.getAnalytics = async (req, res) => {
       .flatMap(value => String(value).split(',')).map(value => value.trim()).filter(Boolean))].sort();
     if (eventIds.length > 100 || eventIds.some(id => id.length > 100)) return res.status(400).json({ error: 'Choose valid events (maximum 100).' });
     const detail = req.query.detail === '1';
-    if (detail && !String(member).trim()) return res.status(400).json({ error: 'Select a team member.' });
+    const detailSource = String(req.query.source || '').trim().slice(0, 40);
+    if (detail && !String(member).trim() && !detailSource) return res.status(400).json({ error: 'Select a team member or lead source.' });
     const detailPage = Math.max(1, parseInt(req.query.page, 10) || 1);
     const detailOutcome = String(req.query.outcome || '').slice(0, 50);
     const detailGroup = String(req.query.group || '').slice(0, 250);
@@ -1726,7 +1727,7 @@ exports.getAnalytics = async (req, res) => {
     const prevTo = new Date(from.getTime() - 86400000);
     const prevFrom = new Date(prevTo.getTime() - spanMs);
 
-    const cacheKey = JSON.stringify({ detail, detailPage, detailOutcome, detailGroup, detailSearch, event: eventIds.join(','), m: member, b: batchId || '', y: year || '', g: granularity, allDates: !req.query.from && !req.query.to, f: ymd(from), t: ymd(to) });
+    const cacheKey = JSON.stringify({ detail, detailPage, detailOutcome, detailGroup, detailSearch, detailSource, event: eventIds.join(','), m: member, b: batchId || '', y: year || '', g: granularity, allDates: !req.query.from && !req.query.to, f: ymd(from), t: ymd(to) });
     const payload = await analyticsCache(cacheKey, async () => {
       const pool = await poolPromise;
       const request = pool.request();
@@ -1738,6 +1739,7 @@ exports.getAnalytics = async (req, res) => {
       if (detail) {
         request.input('detailOffset', sql.Int, (detailPage - 1) * 50);
         request.input('detailOutcome', sql.VarChar(50), detailOutcome);
+        request.input('detailSource', sql.VarChar(40), detailSource);
         request.input('detailGroup', sql.NVarChar(250), detailGroup);
         request.input('detailSearch', sql.NVarChar(100), detailSearch);
       }
@@ -1749,7 +1751,7 @@ exports.getAnalytics = async (req, res) => {
       request.input('prevTo', sql.Date, ymd(prevTo));
 
       const allDates = !req.query.from && !req.query.to;
-      const scopeC = analyticsScope('c', { batchId, year }) + (hasEvent ? ' AND ' + ('c.BATCH_CODE IN (SELECT BATCH_CODE FROM dbo.[' + TABLES.VISITOR_BATCH + '] WHERE ' + eventScope() + ')') : '') + (member ? ' AND c.ASSIGNED_TO_USER_CODE = @member' : '');
+      const scopeC = analyticsScope('c', { batchId, year }) + (hasEvent ? ' AND ' + ('c.BATCH_CODE IN (SELECT BATCH_CODE FROM dbo.[' + TABLES.VISITOR_BATCH + '] WHERE ' + eventScope() + ')') : '') + (member ? ' AND c.ASSIGNED_TO_USER_CODE = @member' : '') + (detailSource ? " AND @detailSource = 'INTERNAL'" : '');
       const bucketL = bucketExpr(granularity, 'l.CREATED_DATE');
 
       const q = `
@@ -1808,6 +1810,7 @@ exports.getAnalytics = async (req, res) => {
       WHERE el.PUSHED_BATCH_CODE IS NULL
         ${hasEvent ? 'AND ' + eventScope('el.') : ''}
         ${member ? 'AND el.ASSIGNED_TO_USER_CODE = @member' : ''}
+        ${detailSource ? 'AND el.SOURCE_NAME = @detailSource' : ''}
         ${batchId ? 'AND 1 = 0' : ''}
         ${year ? 'AND YEAR(COALESCE(el.REGISTERED_DATE, el.CREATED_DATE)) = @yr' : ''}
         AND (
@@ -1938,7 +1941,7 @@ exports.getAnalytics = async (req, res) => {
         CASE WHEN CM.ACTIVE = 0 THEN 'xxxxxx@xxxxx.xxx'
           WHEN ISJSON(CP.PERSON_EMAIL) = 1 THEN JSON_VALUE(CP.PERSON_EMAIL, '$[0]') END AS EMAIL
       INTO #Detail
-      FROM #A a
+      FROM (SELECT * FROM #A WHERE ASSIGNED_TO_USER_CODE IS NOT NULL) a
       JOIN dbo.[${TABLES.VISITOR_BATCH_CONTACT}] c ON a.KIND = 'INTERNAL' AND a.CONTACT_CODE = c.CONTACT_CODE
       JOIN dbo.[${TABLES.VISITOR_BATCH}] b ON b.BATCH_CODE = a.BATCH_CODE
       LEFT JOIN dbo.VISITOR_EVENT_LIST ev ON ev.EVENT_ID = b.EVENT_ID
@@ -1947,7 +1950,7 @@ exports.getAnalytics = async (req, res) => {
       SELECT a.*, el.EVENT_ID, COALESCE(ev.EVENT_NAME, el.EVENT_NAME), ev.EDITION_YEAR,
         CAST(NULL AS NVARCHAR(200)), CAST('external:' + ISNULL(el.EVENT_ID, '') + ':' + a.SOURCE_NAME AS NVARCHAR(250)),
         el.NAME, el.COMPANY, el.MOBILE, el.EMAIL
-      FROM #A a
+      FROM (SELECT * FROM #A WHERE ASSIGNED_TO_USER_CODE IS NOT NULL) a
       JOIN dbo.[${TABLES.VISITOR_EXTERNAL_LEAD}] el ON a.KIND = 'EXTERNAL' AND a.CONTACT_CODE = CAST(el.LEAD_ID AS NVARCHAR(100))
       LEFT JOIN dbo.VISITOR_EVENT_LIST ev ON ev.EVENT_ID = el.EVENT_ID;
 

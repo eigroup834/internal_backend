@@ -50,7 +50,7 @@ test('malformed responses and unsafe pagination fail before writes', () => {
     { success: true, data: [], meta: { pages: -1 } }]) assert.throws(() => parsePage(body));
 });
 
-test('lead import only inserts, maps source UUID, and skips deleted registrations', async () => {
+test('lead import inserts new leads, corrects event IDs, and skips deleted registrations', async () => {
   const pool = mockPool(() => ({ recordset: [{ inserted: 1 }] }));
   const api = job(pool);
   const inserted = await api.upsertRows(pool, [
@@ -66,7 +66,8 @@ test('lead import only inserts, maps source UUID, and skips deleted registration
   assert.equal(params.sourceName, 'EXHIBITOR_TURNED_VISITOR');
   assert.match(query, /IF NOT EXISTS[\s\S]*INSERT INTO/);
   assert.match(query, /WITH \(UPDLOCK, SERIALIZABLE\)/);
-  assert.doesNotMatch(query, /UPDATE\s+dbo\.\[VISITOR_EXTERNAL_LEAD\]|DELETE\s/i);
+  assert.match(query, /UPDATE lead\s+SET EVENT_ID = @eventId/);
+  assert.doesNotMatch(query, /DELETE\s/i);
   assert.match(query, /UPDATE dbo.VISITOR_INTEGRATION_REGISTRATION_EVENT/);
   assert.match(query, /COMMIT/);
   await assert.rejects(api.upsertRows(pool, [{ id: 'missing-event' }], true, true), /missing eventId/);
@@ -102,6 +103,10 @@ test('sync reads every page, saves the event catalogue, and is repeatable', asyn
   assert.equal(first.inserted, 2);
   assert.equal((await api.runPostShowSync()).inserted, 0);
   assert.equal(urls.length, 4);
+  assert.ok(urls.every(url => !new URL(url).searchParams.has('category')));
+  const eventUpdates = pool.calls.filter(({ params }) => params.syncEvent === event.id);
+  assert.deepEqual(eventUpdates.map(({ params }) => params.message), ['2 fetched, 2 new', '2 fetched, 0 new']);
+  assert.ok(eventUpdates.every(({ query }) => query.includes('SOURCE_NAME = @src AND EVENT_ID = @syncEvent')));
   assert.equal(catalogs.length, 4);
   assert.equal(catalogs[0].length, 1);
 });

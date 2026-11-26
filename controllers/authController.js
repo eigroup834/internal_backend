@@ -4,6 +4,7 @@ const { getAccessLevels } = require('../utils/accessLevels');
 const { poolPromise, sql } = require('../db');
 const jwt = require('jsonwebtoken');
 const { TABLES } = require('../helper');
+const { alertIfOutsideLogin } = require('../utils/outsideLoginAlert');
 
 function getTokenExpiryInSeconds() {
   const now = new Date();
@@ -19,6 +20,7 @@ function getTokenExpiryInSeconds() {
 }
 
 exports.login = async (req, res) => {
+  alertIfOutsideLogin(req);
   const { username, password } = req.body;
 
   if (!username || !password) {

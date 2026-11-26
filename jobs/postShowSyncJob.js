@@ -4,6 +4,7 @@ const { getPool, withRetry } = require('../db');
 const { TABLES } = require('../helper');
 const sql = require('mssql');
 
+const FINTECH_EVENT_ID = process.env.FINTECH_SYNC_EVENT_ID || 'ef1c18fa-bc80-4aac-bbbf-a28d4429e4d5';
 const SOURCE_NAME = 'POST_SHOW_SALES';
 const EXHIBITOR_TURNED_VISITOR = 'EXHIBITOR_TURNED_VISITOR';
 const T = `dbo.[${TABLES.VISITOR_EXTERNAL_LEAD}]`;
@@ -12,7 +13,7 @@ const STATE = `dbo.[${TABLES.VISITOR_SYNC_STATE}]`;
 const BASE_URL = process.env.POST_SHOW_API_URL || 'https://eiindia.info/api/v1/integration/registrations';
 const API_KEY = process.env.POST_SHOW_API_KEY || '';
 const PAGE_SIZE = 500;
-const CATEGORIES = 'VISITOR,DELEGATE,SPEAKER';
+const LEAD_CATEGORIES = new Set(['VISITOR', 'DELEGATE', 'BUYER', 'SPEAKER', 'SPONSOR']);
 
 function textValue(value, maxLength) {
   if (value === null || value === undefined) return null;
@@ -23,9 +24,15 @@ function textValue(value, maxLength) {
   return text.trim().slice(0, maxLength) || null;
 }
 
-async function writeCursor(pool, lastDate, status, message) {
+function leadCategory(value) {
+  const category = textValue(value, 20)?.toUpperCase();
+  return LEAD_CATEGORIES.has(category) ? category : 'VISITOR';
+}
+
+async function writeCursor(pool, lastDate, status, message, sourceName = SOURCE_NAME, eventId = '') {
   await withRetry(() => pool.request()
-    .input('src', sql.VarChar(40), SOURCE_NAME)
+    .input('src', sql.VarChar(40), sourceName)
+    .input('syncEvent', sql.VarChar(100), eventId)
     .input('lastDate', sql.DateTime, lastDate)
     .input('status', sql.VarChar(20), status)
     .input('message', sql.NVarChar(1000), message || null)
@@ -35,17 +42,20 @@ async function writeCursor(pool, lastDate, status, message) {
           LAST_RUN_DATE    = GETDATE(),
           LAST_RUN_STATUS  = @status,
           LAST_RUN_MESSAGE = @message
-      WHERE SOURCE_NAME = @src;
+      WHERE SOURCE_NAME = @src AND EVENT_ID = @syncEvent;
 
       IF @@ROWCOUNT = 0
-        INSERT INTO ${STATE} (SOURCE_NAME, LAST_SYNCED_DATE, LAST_RUN_DATE, LAST_RUN_STATUS, LAST_RUN_MESSAGE)
-        VALUES (@src, @lastDate, GETDATE(), @status, @message);
+        INSERT INTO ${STATE} (SOURCE_NAME, EVENT_ID, LAST_SYNCED_DATE, LAST_RUN_DATE, LAST_RUN_STATUS, LAST_RUN_MESSAGE)
+        VALUES (@src, @syncEvent, @lastDate, GETDATE(), @status, @message);
     `));
+}
+
+function registrationSource(row) {
+  return row.dataCategory === EXHIBITOR_TURNED_VISITOR ? EXHIBITOR_TURNED_VISITOR : SOURCE_NAME;
 }
 
 async function fetchPage(page, since) {
   const url = new URL(BASE_URL);
-  url.searchParams.set('category', CATEGORIES);
   url.searchParams.set('page', String(page));
   url.searchParams.set('limit', String(PAGE_SIZE));
   if (since) url.searchParams.set('since', new Date(since).toISOString());
@@ -56,20 +66,21 @@ async function fetchPage(page, since) {
   return parsePage(body);
 }
 
-// Third argument retained for existing callers; existing leads are always preserved.
+// Third argument retained for existing callers; event mapping can correct an existing lead event ID.
 async function upsertRows(pool, rows, preserveLogged = true, mapEvents = false) {
   let written = 0;
   for (const r of rows) {
     if (!r?.id || r.isDeleted) continue;
     const eventId = r.eventId || r.event?.id || null;
     if (mapEvents && !eventId) throw new Error('Registration is missing eventId');
-    const rowSourceName = r.dataCategory === 'EXHIBITOR_TURNED_VISITOR' ? EXHIBITOR_TURNED_VISITOR : SOURCE_NAME;
+    const rowSourceName = registrationSource(r);
+    if (rowSourceName === SOURCE_NAME && eventId === FINTECH_EVENT_ID) continue;
     const result = await withRetry(() => pool.request()
       .input('mapEvents', sql.Bit, mapEvents)
       .input('eventId', sql.VarChar(100), eventId)
       .input('sourceName', sql.VarChar(40), rowSourceName)
       .input('sourceRefId', sql.VarChar(100), String(r.id))
-      .input('category', sql.VarChar(20), textValue(r.category, 20) || 'VISITOR')
+      .input('category', sql.VarChar(20), leadCategory(r.category))
       .input('name', sql.NVarChar(200), textValue(r.name, 200))
       .input('firstName', sql.NVarChar(100), textValue(r.firstName, 100))
       .input('lastName', sql.NVarChar(100), textValue(r.lastName, 100))
@@ -84,7 +95,7 @@ async function upsertRows(pool, rows, preserveLogged = true, mapEvents = false) 
       .query(`
         SET XACT_ABORT ON;
         BEGIN TRANSACTION;
-        -- Keep existing contacts and user work untouched.
+        -- Insert only when the source registration is new.
         IF NOT EXISTS (
           SELECT 1 FROM ${T} WITH (UPDLOCK, SERIALIZABLE)
           WHERE SOURCE_NAME = @sourceName AND SOURCE_REF_ID = @sourceRefId
@@ -101,6 +112,12 @@ async function upsertRows(pool, rows, preserveLogged = true, mapEvents = false) 
         ELSE SELECT 0 AS inserted;
         IF @mapEvents = 1
         BEGIN
+          UPDATE lead
+          SET EVENT_ID = @eventId
+          FROM ${T} lead
+          WHERE lead.SOURCE_NAME = @sourceName AND lead.SOURCE_REF_ID = @sourceRefId
+            AND (lead.EVENT_ID IS NULL OR lead.EVENT_ID <> @eventId);
+
           UPDATE dbo.VISITOR_INTEGRATION_REGISTRATION_EVENT WITH (UPDLOCK, SERIALIZABLE)
           SET EVENT_ID=@eventId WHERE SOURCE_NAME=@sourceName AND SOURCE_REF_ID=@sourceRefId;
           IF @@ROWCOUNT=0 INSERT dbo.VISITOR_INTEGRATION_REGISTRATION_EVENT (SOURCE_NAME, SOURCE_REF_ID, EVENT_ID)
@@ -137,7 +154,7 @@ async function syncOnce() {
   let pages = 1;
   let seen = 0;
   let inserted = 0;
-  let newest = since ? new Date(since) : null;
+  const eventRuns = new Map();
 
   try {
     do {
@@ -150,21 +167,38 @@ async function syncOnce() {
       await saveEvents(pool, [...catalog.values()]);
       pages = meta.pages || 1;
       seen += rows.length;
-      inserted += await upsertRows(pool, rows, true, true);
-
-      for (const r of rows) {
-        const t = r.createdAt ? new Date(r.createdAt) : null;
-        if (t && (!newest || t > newest)) newest = t;
+      for (const row of rows) {
+        if (!row?.id || row.isDeleted) continue;
+        const source = registrationSource(row);
+        const eventId = row.eventId || row.event?.id;
+        if (!eventId) throw new Error('Registration is missing eventId');
+        if (source === SOURCE_NAME && eventId === FINTECH_EVENT_ID) continue;
+        const key = source + ':' + eventId;
+        if (!eventRuns.has(key)) eventRuns.set(key, { source, eventId, seen: 0, inserted: 0, newest: null });
+        const run = eventRuns.get(key);
+        run.seen += 1;
+        const timestamp = new Date(row.updatedAt || row.createdAt || NaN);
+        if (Number.isFinite(timestamp.getTime()) && (!run.newest || timestamp > run.newest)) run.newest = timestamp;
+        const added = await upsertRows(pool, [row], true, true);
+        run.inserted += added;
+        inserted += added;
       }
       page += 1;
     } while (page <= pages);
 
     const msg = `${seen} fetched, ${inserted} new`;
-    await writeCursor(pool, newest, 'SUCCESS', msg);
+    for (const run of eventRuns.values()) {
+      await writeCursor(pool, run.newest, 'SUCCESS', `${run.seen} fetched, ${run.inserted} new`, run.source, run.eventId);
+    }
+    await writeCursor(pool, null, 'SUCCESS', msg);
     console.log(`postShowSyncJob: ${msg}`);
     return { seen, inserted };
   } catch (err) {
-    await writeCursor(pool, null, 'FAILED', String(err.message).slice(0, 1000));
+    const message = String(err.message).slice(0, 1000);
+    for (const run of eventRuns.values()) {
+      await writeCursor(pool, null, 'FAILED', message, run.source, run.eventId);
+    }
+    await writeCursor(pool, null, 'FAILED', message);
     console.error('postShowSyncJob error:', err.message);
     throw err;
   }

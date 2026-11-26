@@ -4,6 +4,7 @@ const { getPool, withRetry } = require('../db');
 const { TABLES } = require('../helper');
 const sql = require('mssql');
 
+const SYNC_EVENT_ID = process.env.FINTECH_SYNC_EVENT_ID || 'ef1c18fa-bc80-4aac-bbbf-a28d4429e4d5';
 const SOURCE_NAME = 'FINTECH_DELEGATE';
 const T = `dbo.[${TABLES.VISITOR_EXTERNAL_LEAD}]`;
 const STATE = `dbo.[${TABLES.VISITOR_SYNC_STATE}]`;
@@ -35,7 +36,8 @@ const toDate = (v) => {
 async function readCursor(pool) {
   const r = await withRetry(() => pool.request()
     .input('src', sql.VarChar(40), SOURCE_NAME)
-    .query(`SELECT LAST_SYNCED_ID FROM ${STATE} WHERE SOURCE_NAME = @src`));
+    .input('syncEvent', sql.VarChar(100), SYNC_EVENT_ID)
+    .query(`SELECT LAST_SYNCED_ID FROM ${STATE} WHERE SOURCE_NAME = @src AND EVENT_ID = @syncEvent`));
   const n = parseInt(r.recordset[0]?.LAST_SYNCED_ID, 10);
   return Number.isInteger(n) ? n : 0;
 }
@@ -43,6 +45,7 @@ async function readCursor(pool) {
 async function writeCursor(pool, lastId, status, message) {
   await withRetry(() => pool.request()
     .input('src', sql.VarChar(40), SOURCE_NAME)
+    .input('syncEvent', sql.VarChar(100), SYNC_EVENT_ID)
     .input('lastId', sql.VarChar(100), lastId === null ? null : String(lastId))
     .input('status', sql.VarChar(20), status)
     .input('message', sql.NVarChar(1000), message || null)
@@ -52,11 +55,11 @@ async function writeCursor(pool, lastId, status, message) {
           LAST_RUN_DATE   = GETDATE(),
           LAST_RUN_STATUS = @status,
           LAST_RUN_MESSAGE = @message
-      WHERE SOURCE_NAME = @src;
+      WHERE SOURCE_NAME = @src AND EVENT_ID = @syncEvent;
 
       IF @@ROWCOUNT = 0
-        INSERT INTO ${STATE} (SOURCE_NAME, LAST_SYNCED_ID, LAST_RUN_DATE, LAST_RUN_STATUS, LAST_RUN_MESSAGE)
-        VALUES (@src, @lastId, GETDATE(), @status, @message);
+        INSERT INTO ${STATE} (SOURCE_NAME, EVENT_ID, LAST_SYNCED_ID, LAST_RUN_DATE, LAST_RUN_STATUS, LAST_RUN_MESSAGE)
+        VALUES (@src, @syncEvent, @lastId, GETDATE(), @status, @message);
     `));
 }
 

@@ -6,8 +6,10 @@ const T = `dbo.[${TABLES.VISITOR_EXTERNAL_LEAD}]`;
 const USER = `dbo.[${TABLES.USER}]`;
 const LEAD_LOG = `dbo.[${TABLES.VISITOR_EXTERNAL_LEAD_LOG}]`;
 
+const FINTECH_EVENT_ID = process.env.FINTECH_SYNC_EVENT_ID || 'ef1c18fa-bc80-4aac-bbbf-a28d4429e4d5';
 const SOURCES = ['POST_SHOW_SALES', 'VISITOR_REGISTRATION', 'EXHIBITOR_TURNED_VISITOR', 'FINTECH_DELEGATE'];
-const CATEGORIES = ['VISITOR', 'DELEGATE', 'SPEAKER', 'BUYER', 'OTHER', 'INVALID'];
+const CATEGORIES = ['VISITOR', 'DELEGATE', 'SPEAKER', 'BUYER', 'SPONSOR'];
+const INVALID_CATEGORY = 'INVALID';
 
 const LEAD_LOG_JOIN = `
   OUTER APPLY (
@@ -254,7 +256,7 @@ exports.reclassify = async (req, res) => {
   try {
     const { id } = req.params;
     const { category } = req.body;
-    if (!CATEGORIES.includes(category)) {
+    if (![...CATEGORIES, INVALID_CATEGORY].includes(category)) {
       return res.status(400).json({ error: 'Invalid category' });
     }
     const leadId = parseInt(id, 10);
@@ -447,6 +449,9 @@ function filterEvent(req, request, filters) {
   if (!req.query.eventId || req.leadCollection === 'fintech') return;
   request.input('eventId', sql.VarChar(100), String(req.query.eventId));
   filters.push('l.EVENT_ID = @eventId');
+  if (String(req.query.eventId).toLowerCase() === FINTECH_EVENT_ID.toLowerCase()) {
+    filters.push("l.SOURCE_NAME <> 'POST_SHOW_SALES'");
+  }
 }
 
 exports.events = async (req, res) => {
