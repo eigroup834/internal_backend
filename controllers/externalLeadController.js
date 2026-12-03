@@ -7,8 +7,10 @@ const USER = `dbo.[${TABLES.USER}]`;
 const LEAD_LOG = `dbo.[${TABLES.VISITOR_EXTERNAL_LEAD_LOG}]`;
 
 const FINTECH_EVENT_ID = process.env.FINTECH_SYNC_EVENT_ID || 'ef1c18fa-bc80-4aac-bbbf-a28d4429e4d5';
+
+const FINTECH_SOURCES = "('FINTECH_DELEGATE', 'FINTECH_REGISTRATION')";
 const SOURCES = ['POST_SHOW_SALES', 'VISITOR_REGISTRATION', 'EXHIBITOR_TURNED_VISITOR', 'FINTECH_DELEGATE'];
-const CATEGORIES = ['VISITOR', 'DELEGATE', 'SPEAKER', 'BUYER', 'SPONSOR'];
+const CATEGORIES = ['VISITOR', 'DELEGATE', 'PAID_DELEGATE', 'SPEAKER', 'BUYER', 'SPONSOR'];
 const INVALID_CATEGORY = 'INVALID';
 
 const LEAD_LOG_JOIN = `
@@ -70,7 +72,7 @@ exports.list = async (req, res) => {
     const request = pool.request();
 
     const baseFilters = ['l.PUSHED_BATCH_CODE IS NULL'];
-    if (req.leadCollection === 'fintech') baseFilters.push("l.SOURCE_NAME = 'FINTECH_DELEGATE'");
+    if (req.leadCollection === 'fintech') baseFilters.push(`l.SOURCE_NAME IN ${FINTECH_SOURCES}`);
     scopeToMember(req, request, baseFilters);
     filterEvent(req, request, baseFilters);
     if (search) {
@@ -85,7 +87,7 @@ exports.list = async (req, res) => {
     let sourceFilter = null;
     if (source && SOURCES.includes(source)) {
       request.input('source', sql.VarChar(40), source);
-      sourceFilter = 'l.SOURCE_NAME = @source';
+      sourceFilter = source === 'FINTECH_DELEGATE' ? `l.SOURCE_NAME IN ${FINTECH_SOURCES}` : 'l.SOURCE_NAME = @source';
     }
     let categoryFilter = null;
     if (category && CATEGORIES.includes(category)) {
@@ -118,12 +120,15 @@ exports.list = async (req, res) => {
 
     const q = `
       SELECT
-        l.LEAD_ID, l.SOURCE_NAME, l.CATEGORY, l.NAME, l.DESIGNATION, l.DEPARTMENT, l.COMPANY,
+        l.LEAD_ID, CASE WHEN l.SOURCE_NAME = 'FINTECH_REGISTRATION' THEN 'FINTECH_DELEGATE' ELSE l.SOURCE_NAME END AS SOURCE_NAME, l.CATEGORY, l.NAME, l.DESIGNATION, l.DEPARTMENT, l.COMPANY,
         l.EMAIL, l.MOBILE, l.INDUSTRY, l.CITY, l.EVENT_ID, l.EVENT_NAME, l.REGISTERED_DATE,
         CASE WHEN l.SOURCE_NAME = 'EXHIBITOR_TURNED_VISITOR'
           THEN COALESCE(JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.assignedPersonName'),
             JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.assignedpersonname'))
           ELSE NULL END AS assignedpersonname,
+        CASE WHEN l.SOURCE_NAME IN ('FINTECH_DELEGATE', 'FINTECH_REGISTRATION')
+          THEN JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.status')
+          ELSE NULL END AS PAYMENT_STATUS,
         l.ASSIGNED_TO_USER_CODE, l.ASSIGNED_DATE, u.USERNAME AS ASSIGNED_TO_NAME,
         LatestLog.STATUS AS CURRENT_STATUS,
         LatestLog.REMARKS AS LAST_REMARK,
@@ -137,7 +142,7 @@ exports.list = async (req, res) => {
 
       SELECT COUNT(*) AS total FROM ${T} l ${LEAD_LOG_JOIN} ${listWhere};
 
-      SELECT l.SOURCE_NAME, COUNT(*) AS n FROM ${T} l ${LEAD_LOG_JOIN} ${bySourceWhere} GROUP BY l.SOURCE_NAME;
+      SELECT CASE WHEN l.SOURCE_NAME = 'FINTECH_REGISTRATION' THEN 'FINTECH_DELEGATE' ELSE l.SOURCE_NAME END AS SOURCE_NAME, COUNT(*) AS n FROM ${T} l ${LEAD_LOG_JOIN} ${bySourceWhere} GROUP BY CASE WHEN l.SOURCE_NAME = 'FINTECH_REGISTRATION' THEN 'FINTECH_DELEGATE' ELSE l.SOURCE_NAME END;
 
       SELECT l.CATEGORY, COUNT(*) AS n FROM ${T} l ${LEAD_LOG_JOIN} ${byCategoryWhere} GROUP BY l.CATEGORY;
 
@@ -188,7 +193,7 @@ exports.designations = async (req, res) => {
       'l.PUSHED_BATCH_CODE IS NULL',
       "l.DESIGNATION IS NOT NULL AND LTRIM(RTRIM(l.DESIGNATION)) <> ''",
     ];
-    if (req.leadCollection === 'fintech') filters.push("l.SOURCE_NAME = 'FINTECH_DELEGATE'");
+    if (req.leadCollection === 'fintech') filters.push(`l.SOURCE_NAME IN ${FINTECH_SOURCES}`);
     scopeToMember(req, request, filters);
     filterEvent(req, request, filters);
 
@@ -240,7 +245,7 @@ exports.assign = async (req, res) => {
           UPDATED_DATE          = GETDATE()
       WHERE LEAD_ID IN (${idParams.join(',')})
         AND PUSHED_BATCH_CODE IS NULL
-        ${req.leadCollection === 'fintech' ? "AND SOURCE_NAME = 'FINTECH_DELEGATE'" : ''};
+        ${req.leadCollection === 'fintech' ? `AND SOURCE_NAME IN ${FINTECH_SOURCES}` : ''};
 
       SELECT @@ROWCOUNT AS updated;
     `);
@@ -432,7 +437,7 @@ exports.requireLeadAccess = async (req, res, next) => {
     const result = await pool.request()
       .input('leadId', sql.BigInt, leadId)
       .query(`SELECT ASSIGNED_TO_USER_CODE FROM ${T} WHERE LEAD_ID = @leadId AND PUSHED_BATCH_CODE IS NULL
-        ${req.leadCollection === 'fintech' ? "AND SOURCE_NAME = 'FINTECH_DELEGATE'" : ''}`);
+        ${req.leadCollection === 'fintech' ? `AND SOURCE_NAME IN ${FINTECH_SOURCES}` : ''}`);
     const lead = result.recordset[0];
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
     if (!hasAccessLevel(req.user, HEAD_LEVELS) && lead.ASSIGNED_TO_USER_CODE !== req.user?.user_code) {

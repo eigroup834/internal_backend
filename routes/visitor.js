@@ -55,6 +55,16 @@ router.post('/fintech-delegates/sync', requireLevel(MANAGE), async (req, res) =>
   }
 });
 
+router.post('/fintech-delegates/refresh-status', requireLevel(MANAGE), async (req, res) => {
+  try {
+    const result = await require('../jobs/fintechDelegateSyncJob').refreshFintechStatuses();
+    res.json({ success: true, ...result });
+  } catch (err) {
+    console.error('Fintech status refresh failed:', err.message);
+    res.status(502).json({ error: 'Unable to refresh Fintech statuses. Check the source API and backend logs.' });
+  }
+});
+
 router.get('/external-leads',                    requireLevel(VIEW), extCtrl.list);
 router.get('/external-leads/events', requireLevel(VIEW), extCtrl.events);
 router.get('/external-leads/designations',       requireLevel(VIEW), extCtrl.designations);

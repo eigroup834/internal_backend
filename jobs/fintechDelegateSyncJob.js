@@ -230,6 +230,92 @@ async function syncDelegates() {
   }
 }
 
+
+async function refreshFintechStatuses() {
+  if (!API_URL || !API_KEY) throw new Error('FINTECH_API_URL / FINTECH_API_KEY not set');
+  if (running) throw new Error('Fintech delegate sync is already running');
+  running = true;
+  try {
+    const pool = await getPool();
+    let afterId = 0;
+    const all = [];
+    for (;;) {
+      const { rows, lastId } = await fetchBatch(afterId);
+      if (rows.length === 0) break;
+      all.push(...rows);
+      const maxId = Number.isInteger(lastId)
+        ? lastId
+        : rows.reduce((m, r) => Math.max(m, Number(r.id) || 0), afterId);
+      if (maxId <= afterId) throw new Error('Fintech API pagination did not advance');
+      afterId = maxId;
+      if (rows.length < BATCH_SIZE) break;
+    }
+    const seen = all.length;
+    let updated = 0;
+    const withStatus = all.filter((r) => r.status !== undefined && r.status !== null);
+
+    // Pass 1: leads carrying this exact source ref id take the API status as-is.
+    const matchedRefs = new Set();
+    for (const r of withStatus) {
+      const result = await withRetry(() => pool.request()
+        .input('src', sql.VarChar(40), SOURCE_NAME)
+        .input('ref', sql.VarChar(100), String(r.id))
+        .input('status', sql.NVarChar(20), String(r.status))
+        .query(`
+          SELECT 1 AS found FROM ${T} WHERE SOURCE_NAME = @src AND SOURCE_REF_ID = @ref;
+          UPDATE ${T}
+          SET RAW_JSON = JSON_MODIFY(RAW_JSON, '$.status', @status)
+          WHERE SOURCE_NAME = @src AND SOURCE_REF_ID = @ref AND ISJSON(RAW_JSON) = 1
+            AND ISNULL(JSON_VALUE(RAW_JSON, '$.status'), '') <> @status;
+        `));
+      if (result.recordsets[0]?.length) matchedRefs.add(String(r.id));
+      updated += result.rowsAffected[result.rowsAffected.length - 1] || 0;
+    }
+
+    // Pass 2: a person who re-registered under a new id was deduped onto their old lead
+    // (matched by email/mobile). If the newer registration is paid, mark that lead paid.
+    for (const r of withStatus) {
+      if (matchedRefs.has(String(r.id)) || String(r.status) !== '1') continue;
+      const result = await withRetry(() => pool.request()
+        .input('src', sql.VarChar(40), SOURCE_NAME)
+        .input('email', sql.NVarChar(200), clean(r.email))
+        .input('mobile', sql.VarChar(50), clean(r.mobile))
+        .query(`
+          UPDATE ${T}
+          SET RAW_JSON = JSON_MODIFY(RAW_JSON, '$.status', '1')
+          WHERE SOURCE_NAME = @src AND ISJSON(RAW_JSON) = 1
+            AND ISNULL(JSON_VALUE(RAW_JSON, '$.status'), '') <> '1'
+            AND ((@email IS NOT NULL AND LOWER(LTRIM(RTRIM(EMAIL))) = LOWER(@email))
+              OR (@mobile IS NOT NULL AND MOBILE = @mobile));
+        `));
+      updated += result.rowsAffected[0] || 0;
+    }
+    // Paid delegates (status 1) get the Paid Delegate lead type.
+    const cat = await withRetry(() => pool.request().query(`
+      UPDATE ${T} SET CATEGORY = 'PAID_DELEGATE', UPDATED_DATE = GETDATE()
+      WHERE SOURCE_NAME = '${SOURCE_NAME}' AND PUSHED_BATCH_CODE IS NULL AND ISJSON(RAW_JSON) = 1
+        AND JSON_VALUE(RAW_JSON, '$.status') = '1' AND ISNULL(CATEGORY, '') NOT IN ('PAID_DELEGATE', 'INVALID');
+    `));
+    updated += cat.rowsAffected[0] || 0;
+
+    // ...and a latest log status of Interested (skipped when already Interested).
+    const LOG = `dbo.[${TABLES.VISITOR_EXTERNAL_LEAD_LOG}]`;
+    await withRetry(() => pool.request().query(`
+      INSERT INTO ${LOG} (LOG_ID, LEAD_ID, ACTION_TYPE, STATUS, REMARKS, USER_CODE, USER_NAME, CREATED_DATE)
+      SELECT CONVERT(VARCHAR(36), NEWID()), l.LEAD_ID, 'PAYMENT_SYNC', 'Interested',
+        'Auto-marked Interested: payment received (status paid)', 'SYSTEM', 'System', GETDATE()
+      FROM ${T} l
+      OUTER APPLY (SELECT TOP 1 STATUS FROM ${LOG} ll WHERE ll.LEAD_ID = l.LEAD_ID ORDER BY ll.CREATED_DATE DESC) x
+      WHERE l.SOURCE_NAME = '${SOURCE_NAME}' AND l.PUSHED_BATCH_CODE IS NULL AND ISJSON(l.RAW_JSON) = 1
+        AND JSON_VALUE(l.RAW_JSON, '$.status') = '1' AND ISNULL(x.STATUS, '') <> 'Interested';
+    `));
+    console.log(`fintechDelegateSyncJob: status refresh — ${seen} fetched, ${updated} updated`);
+    return { seen, updated };
+  } finally {
+    running = false;
+  }
+}
+
 async function runFintechDelegateSync() {
   if (running) throw new Error('Fintech delegate sync is already running');
   running = true;
@@ -237,7 +323,8 @@ async function runFintechDelegateSync() {
 }
 
 if (require.main === module) {
-  runFintechDelegateSync().then(() => process.exit(0)).catch(() => process.exit(1));
+  const task = process.argv.includes('--refresh-status') ? refreshFintechStatuses : runFintechDelegateSync;
+  task().then(() => process.exit(0)).catch((e) => { console.error(e.message); process.exit(1); });
 } else {
   const schedule = process.env.FINTECH_DELEGATE_SYNC_CRON || '*/10 * * * *';
   cron.schedule(schedule, () => { runFintechDelegateSync().catch(() => {}); });
@@ -248,4 +335,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { runFintechDelegateSync };
+module.exports = { runFintechDelegateSync, refreshFintechStatuses };
