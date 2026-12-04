@@ -71,7 +71,20 @@ router.get('/external-leads/designations',       requireLevel(VIEW), extCtrl.des
 router.post('/external-leads/assign',            requireLevel(MANAGE), extCtrl.assign);
 router.patch('/external-leads/:id/reclassify',   requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.reclassify);
 router.post('/external-leads/:id/log',           requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.addLeadLog);
-router.get('/external-leads/:id/logs',           requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.getLeadLogs);
+router.get('/external-leads/:id/email-templates', requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.emailTemplates);
+router.get('/external-leads/:id/emails',         requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.leadEmails);
+router.post('/external-leads/:id/email',          requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.sendLeadEmail);
+router.patch('/external-leads/:id/confirmation', requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.setConfirmation);
+router.get('/external-leads/:id/details',         requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.details);
+router.post('/external-leads/hosted-buyers/sync', requireLevel(MANAGE), async (req, res) => {
+  try {
+    res.json({ success: true, results: await require('../jobs/hostedBuyerSyncJob').runHostedBuyerSync() });
+  } catch (err) {
+    console.error('Hosted buyer sync failed:', err.message);
+    res.status(502).json({ error: 'Unable to sync hosted buyers. Check the backend sync logs.' });
+  }
+});
+router.get('/external-leads/:id/logs',          requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.getLeadLogs);
 router.patch('/external-leads/:id/remark',       requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.editRemark);
 
 router.get('/team-members',                 ctrl.getTeamMembers);

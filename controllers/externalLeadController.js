@@ -1,6 +1,7 @@
 const { hasAccessLevel } = require('../utils/accessLevels');
 const { poolPromise, sql } = require('../db');
 const { TABLES } = require('../helper');
+const nodemailer = require('nodemailer');
 
 const T = `dbo.[${TABLES.VISITOR_EXTERNAL_LEAD}]`;
 const USER = `dbo.[${TABLES.USER}]`;
@@ -9,7 +10,7 @@ const LEAD_LOG = `dbo.[${TABLES.VISITOR_EXTERNAL_LEAD_LOG}]`;
 const FINTECH_EVENT_ID = process.env.FINTECH_SYNC_EVENT_ID || 'ef1c18fa-bc80-4aac-bbbf-a28d4429e4d5';
 
 const FINTECH_SOURCES = "('FINTECH_DELEGATE', 'FINTECH_REGISTRATION')";
-const SOURCES = ['POST_SHOW_SALES', 'VISITOR_REGISTRATION', 'EXHIBITOR_TURNED_VISITOR', 'FINTECH_DELEGATE'];
+const SOURCES = ['POST_SHOW_SALES', 'VISITOR_REGISTRATION', 'EXHIBITOR_TURNED_VISITOR', 'FINTECH_DELEGATE', 'HOSTED_BUYER'];
 const CATEGORIES = ['VISITOR', 'DELEGATE', 'PAID_DELEGATE', 'SPEAKER', 'BUYER', 'SPONSOR'];
 const INVALID_CATEGORY = 'INVALID';
 
@@ -55,6 +56,14 @@ function scopeToMember(req, request, filters) {
   }
 }
 
+let confirmationColumn = null;
+async function hasConfirmationColumn(pool) {
+  if (confirmationColumn) return true;
+  const r = await pool.request().query(`SELECT COL_LENGTH('${T.replace(/[\[\]]/g, '')}', 'CONFIRMATION_STATUS') AS c`);
+  confirmationColumn = r.recordset[0].c ? true : null;
+  return !!confirmationColumn;
+}
+
 exports.list = async (req, res) => {
   try {
     const { source = '', category = '', designation = '', assigned = '', status = '', worked = '', search = '', sortBy = '', sortDir = '', page = 1, limit = 50 } = req.query;
@@ -70,6 +79,7 @@ exports.list = async (req, res) => {
 
     const pool = await poolPromise;
     const request = pool.request();
+    const confirmationSelect = (await hasConfirmationColumn(pool)) ? 'l.CONFIRMATION_STATUS' : 'CAST(NULL AS VARCHAR(20))';
 
     const baseFilters = ['l.PUSHED_BATCH_CODE IS NULL'];
     if (req.leadCollection === 'fintech') baseFilters.push(`l.SOURCE_NAME IN ${FINTECH_SOURCES}`);
@@ -129,6 +139,13 @@ exports.list = async (req, res) => {
         CASE WHEN l.SOURCE_NAME IN ('FINTECH_DELEGATE', 'FINTECH_REGISTRATION')
           THEN JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.status')
           ELSE NULL END AS PAYMENT_STATUS,
+        CASE WHEN l.SOURCE_NAME = 'HOSTED_BUYER' THEN COALESCE(JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.Intent_of_Engagement'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.Intent_of_Engagement'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.intent_of_engagement'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.intent_of_engagement'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.Intent_of_Engagement'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.Intent_of_Engagement'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.intent_of_engagement'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.intent_of_engagement')) ELSE NULL END AS HB_INTENT,
+        CASE WHEN l.SOURCE_NAME = 'HOSTED_BUYER' THEN COALESCE(JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.Company_Turnover'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.Company_Turnover'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.company_turnover'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.company_turnover'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.Company_Turnover'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.Company_Turnover'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.company_turnover'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.company_turnover')) ELSE NULL END AS HB_TURNOVER,
+        CASE WHEN l.SOURCE_NAME = 'HOSTED_BUYER' THEN COALESCE(JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.Linkedin_Profile_Url'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.Linkedin_Profile_Url'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.linkedin_profile_url'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.linkedin_profile_url'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.Linkedin_Profile_Url'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.Linkedin_Profile_Url'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.linkedin_profile_url'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.linkedin_profile_url')) ELSE NULL END AS HB_LINKEDIN,
+        CASE WHEN l.SOURCE_NAME = 'HOSTED_BUYER' THEN COALESCE(JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.No_Outlets'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.No_Outlets'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.no_outlets'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.no_outlets'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.outlets'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.outlets'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.No_Outlets'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.No_Outlets'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.no_outlets'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.no_outlets'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.outlets'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.outlets')) ELSE NULL END AS HB_OUTLETS,
+        CASE WHEN l.SOURCE_NAME = 'HOSTED_BUYER' THEN COALESCE(JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.Company_Profile'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.Company_Profile'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.company_profile'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.company_profile'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.Company_Profile'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.Company_Profile'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.company_profile'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.company_profile')) ELSE NULL END AS HB_OVERVIEW,
+        CASE WHEN l.SOURCE_NAME = 'HOSTED_BUYER' THEN COALESCE(JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.Product_Interest'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.Product_Interest'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.product_interest'), JSON_VALUE(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.product_interest'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.Product_Interest'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.Product_Interest'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.fields.product_interest'), JSON_QUERY(CASE WHEN ISJSON(l.RAW_JSON) = 1 THEN l.RAW_JSON ELSE N'{}' END, '$.product_interest')) ELSE NULL END AS HB_PRODUCT_INTEREST,
+        CASE WHEN l.CATEGORY = 'BUYER' THEN ${confirmationSelect} ELSE NULL END AS HB_CONFIRMATION,
         l.ASSIGNED_TO_USER_CODE, l.ASSIGNED_DATE, u.USERNAME AS ASSIGNED_TO_NAME,
         LatestLog.STATUS AS CURRENT_STATUS,
         LatestLog.REMARKS AS LAST_REMARK,
@@ -308,6 +325,36 @@ exports.reclassify = async (req, res) => {
   }
 };
 
+exports.setConfirmation = async (req, res) => {
+  const status = req.body?.status;
+  if (!['CONFIRMED', 'NOT_CONFIRMED'].includes(status)) return res.status(400).json({ error: 'Invalid confirmation status' });
+  try {
+    const pool = await poolPromise;
+    if (!(await hasConfirmationColumn(pool))) return res.status(500).json({ error: 'Confirmation is not set up. Run sql/email_templates.sql.' });
+    const r = await pool.request()
+      .input('leadId', sql.BigInt, Number(req.params.id))
+      .input('status', sql.VarChar(20), status)
+      .input('userCode', sql.VarChar(100), req.user?.user_code || 'SYSTEM')
+      .input('userName', sql.NVarChar(200), req.user?.username || '')
+      .query(`
+        DECLARE @old VARCHAR(20) = (SELECT CONFIRMATION_STATUS FROM ${T} WHERE LEAD_ID = @leadId AND CATEGORY = 'BUYER' AND PUSHED_BATCH_CODE IS NULL);
+        UPDATE ${T} SET CONFIRMATION_STATUS = @status, UPDATED_DATE = GETDATE()
+        WHERE LEAD_ID = @leadId AND CATEGORY = 'BUYER' AND PUSHED_BATCH_CODE IS NULL;
+        DECLARE @updated INT = @@ROWCOUNT;
+        IF @updated > 0 AND ISNULL(@old, '') <> @status
+          INSERT INTO ${LEAD_LOG} (LOG_ID, LEAD_ID, ACTION_TYPE, REMARKS, USER_CODE, USER_NAME, CREATED_DATE)
+          VALUES (CONVERT(VARCHAR(36), NEWID()), @leadId, 'CONFIRMATION',
+            'Buyer marked ' + CASE WHEN @status = 'CONFIRMED' THEN 'Confirmed' ELSE 'Not Confirmed' END,
+            @userCode, @userName, GETDATE());
+        SELECT @updated AS updated;`);
+    if (!r.recordset[0].updated) return res.status(404).json({ error: 'Buyer lead not found' });
+    res.json({ success: true, status });
+  } catch (err) {
+    console.error('externalLeads.setConfirmation error:', err);
+    res.status(500).json({ error: 'Server error' });
+  }
+};
+
 exports.addLeadLog = async (req, res) => {
   try {
     const { id } = req.params;
@@ -425,6 +472,137 @@ exports.getLeadLogs = async (req, res) => {
     res.json(result.recordset);
   } catch (err) {
     console.error('externalLeads.getLeadLogs error:', err);
+    res.status(500).json({ error: 'Server error' });
+  }
+};
+
+exports.details = async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    const r = await pool.request()
+      .input('leadId', sql.BigInt, Number(req.params.id))
+      .query(`SELECT SOURCE_NAME, NAME, COMPANY, EMAIL, MOBILE, CITY, STATE, COUNTRY, WEBSITE, EVENT_NAME, REGISTERED_DATE, RAW_JSON
+        FROM ${T} WHERE LEAD_ID = @leadId AND PUSHED_BATCH_CODE IS NULL`);
+    const row = r.recordset[0];
+    if (!row) return res.status(404).json({ error: 'Lead not found' });
+    let raw = null;
+    try { raw = row.RAW_JSON ? JSON.parse(row.RAW_JSON) : null; } catch { /* leave null */ }
+    delete row.RAW_JSON;
+    res.json({ lead: row, raw });
+  } catch (err) {
+    console.error('externalLeads.details error:', err);
+    res.status(500).json({ error: 'Server error' });
+  }
+};
+
+// Active email templates (source-specific ones only for that source); the dialog filters by chosen lead type.
+exports.emailTemplates = async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    const r = await pool.request()
+      .input('leadId', sql.BigInt, Number(req.params.id))
+      .input('code', sql.VarChar(100), req.user?.user_code || '')
+      .query(`SELECT t.TEMPLATE_ID, t.NAME, t.SUBJECT, t.BODY, t.CATEGORY
+        FROM dbo.VISITOR_EMAIL_TEMPLATE t
+        JOIN ${T} l ON l.LEAD_ID = @leadId
+        WHERE t.IS_ACTIVE = 1 AND (t.SOURCE_NAME IS NULL OR t.SOURCE_NAME = l.SOURCE_NAME)
+        ORDER BY t.NAME;
+        SELECT SMTP_USER FROM ${USER} WHERE USER_CODE = @code;`);
+    res.json({ templates: r.recordsets[0], from: r.recordsets[1][0]?.SMTP_USER || null });
+  } catch (err) {
+    console.error('externalLeads.emailTemplates error:', err);
+    res.status(500).json({ error: 'Email templates are not set up. Run sql/email_templates.sql.' });
+  }
+};
+
+// Every email attempt for a lead, newest first.
+exports.leadEmails = async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    const r = await pool.request().input('leadId', sql.BigInt, Number(req.params.id))
+      .query(`SELECT EMAIL_ID, FROM_EMAIL, TO_EMAIL, SUBJECT, BODY, STATUS, ERROR_MESSAGE, SENT_BY_NAME, SENT_DATE
+        FROM dbo.VISITOR_EXTERNAL_LEAD_EMAIL WHERE LEAD_ID = @leadId ORDER BY SENT_DATE DESC, EMAIL_ID DESC`);
+    res.json(r.recordset);
+  } catch (err) {
+    console.error('externalLeads.leadEmails error:', err);
+    res.status(500).json({ error: 'Email history is not set up. Run sql/email_templates.sql.' });
+  }
+};
+
+async function recordEmail(pool, req, leadId, data) {
+  try {
+    await pool.request()
+      .input('leadId', sql.BigInt, leadId)
+      .input('templateId', sql.Int, Number.isInteger(Number(req.body?.templateId)) ? Number(req.body.templateId) : null)
+      .input('from', sql.VarChar(200), data.from || null)
+      .input('to', sql.VarChar(200), data.to)
+      .input('subject', sql.NVarChar(300), data.subject)
+      .input('body', sql.NVarChar(sql.MAX), data.body)
+      .input('status', sql.VarChar(10), data.status)
+      .input('error', sql.NVarChar(500), data.error ? String(data.error).slice(0, 500) : null)
+      .input('userCode', sql.VarChar(100), req.user?.user_code || 'SYSTEM')
+      .input('userName', sql.NVarChar(200), req.user?.username || '')
+      .query(`INSERT INTO dbo.VISITOR_EXTERNAL_LEAD_EMAIL
+        (LEAD_ID, TEMPLATE_ID, FROM_EMAIL, TO_EMAIL, SUBJECT, BODY, STATUS, ERROR_MESSAGE, SENT_BY_USER_CODE, SENT_BY_NAME)
+        VALUES (@leadId, @templateId, @from, @to, @subject, @body, @status, @error, @userCode, @userName)`);
+    return true;
+  } catch (err) {
+    console.error('externalLeads.recordEmail error (email history not saved):', err.message);
+    return false;
+  }
+}
+
+const escapeHtml = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// Sends the edited template to the lead's email using the signed-in user's own SMTP settings.
+exports.sendLeadEmail = async (req, res) => {
+  const leadId = Number(req.params.id);
+  const subject = String(req.body?.subject || '').trim().slice(0, 300);
+  const body = String(req.body?.body || '').trim();
+  if (!subject || !body) return res.status(400).json({ error: 'Subject and message are required.' });
+  if (body.length > 20000) return res.status(400).json({ error: 'Message is too long.' });
+  try {
+    const pool = await poolPromise;
+    const lead = (await pool.request().input('leadId', sql.BigInt, leadId)
+      .query(`SELECT EMAIL FROM ${T} WHERE LEAD_ID = @leadId AND PUSHED_BATCH_CODE IS NULL`)).recordset[0];
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+    const to = String(lead.EMAIL || '').trim();
+    if (!/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(to)) return res.status(400).json({ error: 'This lead has no valid email address.' });
+
+    const u = (await pool.request().input('code', sql.VarChar(100), req.user?.user_code)
+      .query(`SELECT USERNAME, SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS FROM ${USER} WHERE USER_CODE = @code`)).recordset[0];
+    if (!u?.SMTP_HOST || !u.SMTP_USER || !u.SMTP_PASS) {
+      return res.status(400).json({ error: 'Your email (SMTP) settings are not configured. Ask an admin to set them.' });
+    }
+    const port = Number(u.SMTP_PORT) || 587;
+    const transporter = nodemailer.createTransport({
+      host: u.SMTP_HOST, port, secure: u.SMTP_SECURE === null || u.SMTP_SECURE === undefined ? port === 465 : !!u.SMTP_SECURE,
+      auth: { user: u.SMTP_USER, pass: u.SMTP_PASS },
+      connectionTimeout: 15000, greetingTimeout: 15000, socketTimeout: 30000,
+    });
+    try {
+      await transporter.sendMail({
+        from: `"${String(u.USERNAME || '').replace(/["\r\n]/g, '')}" <${u.SMTP_USER}>`,
+        to, subject, text: body, html: escapeHtml(body).replace(/\r?\n/g, '<br>'),
+      });
+    } catch (mailErr) {
+      console.error('externalLeads.sendLeadEmail smtp error:', mailErr.message);
+      await recordEmail(pool, req, leadId, { from: u.SMTP_USER, to, subject, body, status: 'FAILED', error: mailErr.message });
+      return res.status(502).json({ error: 'Email could not be sent. Check your SMTP settings.' });
+    }
+
+    await pool.request()
+      .input('leadId', sql.BigInt, leadId)
+      .input('remarks', sql.NVarChar(1000), `Email sent to ${to} — Subject: ${subject}`.slice(0, 1000))
+      .input('userCode', sql.VarChar(100), req.user?.user_code || 'SYSTEM')
+      .input('userName', sql.NVarChar(200), req.user?.username || '')
+      .query(`INSERT INTO ${LEAD_LOG} (LOG_ID, LEAD_ID, ACTION_TYPE, STATUS, REMARKS, USER_CODE, USER_NAME, CREATED_DATE)
+        VALUES (CONVERT(VARCHAR(36), NEWID()), @leadId, 'EMAIL', NULL, @remarks, @userCode, @userName, GETDATE());
+        UPDATE ${T} SET UPDATED_DATE = GETDATE() WHERE LEAD_ID = @leadId;`);
+    const tracked = await recordEmail(pool, req, leadId, { from: u.SMTP_USER, to, subject, body, status: 'SENT' });
+    res.json({ success: true, tracked });
+  } catch (err) {
+    console.error('externalLeads.sendLeadEmail error:', err);
     res.status(500).json({ error: 'Server error' });
   }
 };

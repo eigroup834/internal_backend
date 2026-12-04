@@ -18,10 +18,12 @@ const CI_2027_FORMS = new Set([
 
 const CI_FEED = {
   eventId: SYNC_EVENT_ID,
+  cursorId: 'ci-crm-v1:' + SYNC_EVENT_ID,
   url: process.env.VISITOR_API_URL,
   key: process.env.VISITOR_API_KEY,
   keySetting: 'VISITOR_API_KEY',
   refPrefix: '',
+  refId: (row) => row._legacyId ?? 'ci:' + row.id,
   leadEventId: (row) => CI_2027_FORMS.has(clean(row.event_name)) ? SYNC_EVENT_ID : null,
 };
 const WELLNESS_EVENT_ID = process.env.WELLNESS_VISITOR_SYNC_EVENT_ID || 'f59b4d7c-f203-4b30-a02f-c5aef8309a71';
@@ -55,7 +57,7 @@ const toDate = (v) => {
 async function readCursor(pool, feed) {
   const r = await withRetry(() => pool.request()
     .input('src', sql.VarChar(40), SOURCE_NAME)
-    .input('syncEvent', sql.VarChar(100), feed.eventId)
+    .input('syncEvent', sql.VarChar(100), feed.cursorId || feed.eventId)
     .query(`SELECT LAST_SYNCED_ID FROM ${STATE} WHERE SOURCE_NAME = @src AND EVENT_ID = @syncEvent`));
   const n = parseInt(r.recordset[0]?.LAST_SYNCED_ID, 10);
   return Number.isInteger(n) ? n : 0;
@@ -64,7 +66,7 @@ async function readCursor(pool, feed) {
 async function writeCursor(pool, feed, lastId, status, message) {
   await withRetry(() => pool.request()
     .input('src', sql.VarChar(40), SOURCE_NAME)
-    .input('syncEvent', sql.VarChar(100), feed.eventId)
+    .input('syncEvent', sql.VarChar(100), feed.cursorId || feed.eventId)
     .input('lastId', sql.VarChar(100), lastId === null ? null : String(lastId))
     .input('status', sql.VarChar(20), status)
     .input('message', sql.NVarChar(1000), message || null)
@@ -115,11 +117,37 @@ async function fetchWellnessRows(feed, afterId) {
   }
 }
 
+function mapCiSubmission(s) {
+  const f = s.fields || {};
+  const pick = (...keys) => { for (const k of keys) { const v = clean(f[k]); if (v) return v; } return null; };
+  return {
+    id: s.id,
+    _legacyId: f._legacy?.id ?? null,
+    title: pick('title'),
+    fname: pick('fname', 'First_Name'),
+    lname: pick('lname', 'Last_Name'),
+    company: pick('company', 'Organisation') || clean(s.company),
+    designation: pick('designation', 'Designation'),
+    department: pick('department', 'Department'),
+    city: pick('city', 'City'),
+    state: pick('state', 'State'),
+    country: pick('country', 'Country'),
+    mobile: pick('mobile', 'Mobile_No') || clean(s.phone),
+    phone: pick('phone'),
+    email: pick('email', 'Email') || clean(s.email),
+    website: pick('website'),
+    ip_address: pick('ip_address'),
+    event_name: pick('event_name', 'i_am_pre_registering_for') || [...CI_2027_FORMS][0],
+    create_date: pick('create_date') || s.submitted_at,
+    raw: s,
+  };
+}
+
 async function fetchBatch(feed, afterId) {
   if (feed === WELLNESS_FEED) return fetchWellnessRows(feed, afterId);
   const url = new URL(feed.url);
-  url.searchParams.set('since_id', String(afterId));
-  url.searchParams.set('top', String(BATCH_SIZE));
+  url.searchParams.set('after_id', String(afterId));
+  url.searchParams.set('limit', String(BATCH_SIZE));
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
@@ -134,12 +162,10 @@ async function fetchBatch(feed, afterId) {
       throw new Error(`Source API ${res.status} ${res.statusText}: ${body.slice(0, 300)}`);
     }
     const payload = await res.json();
-    if (payload.status !== 'success') {
-      throw new Error(`Source API error: ${payload.message || 'unexpected response'}`);
+    if (!Array.isArray(payload.data) || !payload.paging) {
+      throw new Error(`Source API error: ${payload.message || payload.error || 'unexpected response'}`);
     }
-    const rows = payload.data;
-    if (!Array.isArray(rows)) throw new Error('Source API returned no data array');
-    return { rows };
+    return { rows: payload.data.map(mapCiSubmission) };
   } catch (err) {
     if (err.name === 'AbortError') throw new Error(`Source API timed out after ${API_TIMEOUT_MS}ms`);
     throw err;
@@ -155,7 +181,7 @@ async function upsertRows(pool, feed, rows, recoverMissing) {
     const result = await withRetry(() => pool.request()
       .input('recoverMissing', sql.Bit, recoverMissing)
       .input('sourceName', sql.VarChar(40), SOURCE_NAME)
-      .input('sourceRefId', sql.VarChar(100), feed.refPrefix + String(r.id))
+      .input('sourceRefId', sql.VarChar(100), feed.refId ? String(feed.refId(r)) : feed.refPrefix + String(r.id))
       .input('category', sql.VarChar(20), 'VISITOR')
       .input('name', sql.NVarChar(200), fullName(r))
       .input('firstName', sql.NVarChar(100), clean(r.fname))
@@ -174,7 +200,7 @@ async function upsertRows(pool, feed, rows, recoverMissing) {
       .input('eventId', sql.VarChar(100), feed.leadEventId(r))
       .input('eventName', sql.NVarChar(200), clean(r.event_name))
       .input('registeredDate', sql.DateTime, toDate(r.create_date))
-      .input('rawJson', sql.NVarChar(sql.MAX), JSON.stringify(r))
+      .input('rawJson', sql.NVarChar(sql.MAX), JSON.stringify(r.raw || r))
       .query(`
         SET XACT_ABORT ON;
         BEGIN TRANSACTION;
