@@ -2,6 +2,7 @@ const { poolPromise } = require("../db");
 const sql = require("mssql");
 const ExcelJS = require('exceljs');
 const { TABLES } = require('../helper');
+const { resolveCompanySize } = require('../utils/companyRank');
 
 const generatePersonCode = () => {
   const rawNumber = Date.now() + Math.floor(Math.random() * 1000);
@@ -123,6 +124,8 @@ exports.getCompanies = async (req, res) => {
       CompanyData AS (
         SELECT
           u.REMARKS,
+          u.COMP_SIZE,
+          u.COMP_RANK,
           c.COMPANY_CODE,
           c.COMPANY_NAME,
           c.DIVISION,
@@ -156,7 +159,7 @@ exports.getCompanies = async (req, res) => {
         GROUP BY
           c.COMPANY_CODE, c.COMPANY_NAME, c.DIVISION, c.ADDRESS, c.CITY,
           c.STATE, c.COUNTRY, c.PINCODE, c.PHONES, c.EMAIL, c.WEBSITE,
-          c.OFC_TYPE, c.OLDNAME, c.ISDCODE, c.STDCODE, u.UPDATED_DATE, u.USER_CODE, u.REMARKS,
+          c.OFC_TYPE, c.OLDNAME, c.ISDCODE, c.STDCODE, u.UPDATED_DATE, u.USER_CODE, u.REMARKS, u.COMP_SIZE, u.COMP_RANK,
           pc.PERSON_COUNT, hc.HISTORY_COUNT, usr.USERNAME
       )
       SELECT *
@@ -261,8 +264,13 @@ exports.addCompany = async (req, res) => {
       remarks, division, specialremarks, country, state, city,
       segment = [], usercode, sourcecode, sourceperson, sourcetype, oldname, tags = [],
       nature, orgtype, assocmember, groupCode = null,
-      isdCode = "", stdCode = ""
+      isdCode = "", stdCode = "", compSize
     } = req.body;
+
+    const sizeInfo = resolveCompanySize(compSize);
+    if (!sizeInfo) {
+      return res.status(400).json({ success: false, message: "Invalid Employee Range" });
+    }
 
     await transaction.begin();
 
@@ -296,10 +304,12 @@ exports.addCompany = async (req, res) => {
       .input("ACTIVE", sql.Bit, 1)
       .input("REMARKS", sql.NVarChar(255), remarks || "")
       .input("MANAGEMENT_REMARKS", sql.NVarChar(255), specialremarks || "")
+      .input("COMP_SIZE", sql.VarChar(20), sizeInfo.size)
+      .input("COMP_RANK", sql.VarChar(2), sizeInfo.rank)
       .query(`
         INSERT INTO dbo.[${TABLES.COMP_MASTER}]
-        (COMPANY_CODE, USER_CODE, USERNAME, CREATED_DATE, SOURCE_CODE, ACTIVE, REMARKS, MANAGEMENT_REMARKS)
-        VALUES (@COMPANY_CODE, @USER_CODE, (SELECT USERNAME FROM dbo.[USER] WHERE USER_CODE = @USER_CODE), @CREATED_DATE, @SOURCE_CODE, @ACTIVE, @REMARKS, @MANAGEMENT_REMARKS)
+        (COMPANY_CODE, USER_CODE, USERNAME, CREATED_DATE, SOURCE_CODE, ACTIVE, REMARKS, MANAGEMENT_REMARKS, COMP_SIZE, COMP_RANK)
+        VALUES (@COMPANY_CODE, @USER_CODE, (SELECT USERNAME FROM dbo.[USER] WHERE USER_CODE = @USER_CODE), @CREATED_DATE, @SOURCE_CODE, @ACTIVE, @REMARKS, @MANAGEMENT_REMARKS, @COMP_SIZE, @COMP_RANK)
       `);
 
     await new sql.Request(transaction)
@@ -456,7 +466,7 @@ exports.EditCompany = async (req, res) => {
       remarks, division, specialremarks, country, state, city,
       segment, oldname, usercode,
       nature, orgtype, assocmember, groupCode = null,
-      isdCode = "", stdCode = "", tags = []
+      isdCode = "", stdCode = "", tags = [], compSize
     } = req.body;
 
     if (!companyCode) {
@@ -464,6 +474,11 @@ exports.EditCompany = async (req, res) => {
         success: false,
         message: "Company code is required for update"
       });
+    }
+
+    const sizeInfo = resolveCompanySize(compSize);
+    if (!sizeInfo) {
+      return res.status(400).json({ success: false, message: "Invalid Employee Range" });
     }
 
     const UPDATED_DATE = new Date();
@@ -476,10 +491,14 @@ exports.EditCompany = async (req, res) => {
       .input("REMARKS", sql.NVarChar(255), remarks || "")
       .input("MANAGEMENT_REMARKS", sql.NVarChar(255), specialremarks || "")
       .input("UPDATED_DATE", sql.DateTime, UPDATED_DATE)
+      .input("COMP_SIZE", sql.VarChar(20), sizeInfo.size)
+      .input("COMP_RANK", sql.VarChar(2), sizeInfo.rank)
       .query(`
         UPDATE dbo.[${TABLES.COMP_MASTER}]
         SET REMARKS = @REMARKS,
             MANAGEMENT_REMARKS = @MANAGEMENT_REMARKS,
+            COMP_SIZE = @COMP_SIZE,
+            COMP_RANK = @COMP_RANK,
             UPDATED_DATE = @UPDATED_DATE,
             USER_CODE = @USER_CODE,
             USERNAME = (SELECT USERNAME FROM dbo.[USER] WHERE USER_CODE = @USER_CODE)
@@ -726,6 +745,8 @@ exports.GetCompanyDetail = async (req, res) => {
           ds.SOURCE_TYPE,
           m.REMARKS,
           m.MANAGEMENT_REMARKS,
+          m.COMP_SIZE,
+          m.COMP_RANK,
 
           -- LAST UPDATED DETAILS
           h.UPDATED_DATE AS LAST_UPDATED_DATE,
