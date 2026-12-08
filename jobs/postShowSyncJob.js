@@ -3,6 +3,7 @@ const { parsePage, isReady, saveEvents } = require('../utils/integrationEvents')
 const { getPool, withRetry } = require('../db');
 const { TABLES } = require('../helper');
 const sql = require('mssql');
+const { notifyCronFailure } = require('../utils/cronFailureAlert');
 
 const FINTECH_EVENT_ID = process.env.FINTECH_SYNC_EVENT_ID || 'ef1c18fa-bc80-4aac-bbbf-a28d4429e4d5';
 const SOURCE_NAME = 'POST_SHOW_SALES';
@@ -207,8 +208,8 @@ async function syncOnce() {
 if (require.main === module) {
   runPostShowSync().then(() => process.exit(0)).catch(() => process.exit(1));
 } else if (process.env.POST_SHOW_SYNC_DISABLED !== '1') {
-  const schedule = process.env.POST_SHOW_SYNC_CRON || '0 * * * *';
-  cron.schedule(schedule, () => { runPostShowSync().catch(() => {}); });
+  const schedule = process.env.POST_SHOW_SYNC_CRON || '*/3 * * * *';
+  cron.schedule(schedule, () => { runPostShowSync().catch((e) => notifyCronFailure('postShowSyncJob', e)); });
   console.log(`postShowSyncJob scheduled: ${schedule}`);
 }
 

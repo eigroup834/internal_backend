@@ -83,7 +83,13 @@ exports.getCompanies = async (req, res) => {
     if (search && search.trim() !== "") {
       const term = search.trim();
 
-      if (searchBy && searchableColumns[searchBy]) {
+      if (searchBy === "COMPANY_DIVISION") {
+        const tokens = term.split(/[\s,\-–]+/).filter(Boolean).slice(0, 8);
+        tokens.forEach((tok, i) => {
+          request.input(`cd${i}`, `%${tok}%`);
+          whereClauses.push(`UPPER(ISNULL(c.[COMPANY_NAME], '') + ' ' + ISNULL(c.[DIVISION], '')) LIKE UPPER(@cd${i})`);
+        });
+      } else if (searchBy && searchableColumns[searchBy]) {
         const col = searchableColumns[searchBy];
         whereClauses.push(`UPPER(${col}) LIKE UPPER(@search)`);
           if (searchBy === "COMPANY_NAME") {

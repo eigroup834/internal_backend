@@ -3,6 +3,7 @@ const cron = require('node-cron');
 const { getPool, withRetry } = require('../db');
 const { TABLES } = require('../helper');
 const sql = require('mssql');
+const { notifyCronFailure } = require('../utils/cronFailureAlert');
 
 const SOURCE_NAME = 'HOSTED_BUYER';
 const T = `dbo.[${TABLES.VISITOR_EXTERNAL_LEAD}]`;
@@ -277,8 +278,14 @@ if (require.main === module) {
   const arg = process.argv.includes('--wellness') ? 'wellness' : process.argv.includes('--ci') ? 'ci' : 'all';
   runHostedBuyerSync(arg).then((r) => { console.log(JSON.stringify(r)); process.exit(0); }).catch((e) => { console.error(e.message); process.exit(1); });
 } else {
-  const schedule = process.env.HOSTED_BUYER_SYNC_CRON || '20 * * * *';
-  cron.schedule(schedule, () => { runHostedBuyerSync().catch(() => {}); });
+  const schedule = process.env.HOSTED_BUYER_SYNC_CRON || '*/3 * * * *';
+  cron.schedule(schedule, () => {
+    runHostedBuyerSync().then((results) => {
+      for (const [feed, r] of Object.entries(results)) {
+        if (r && r.error) notifyCronFailure(`hostedBuyerSyncJob (${feed})`, new Error(r.error));
+      }
+    }).catch((e) => notifyCronFailure('hostedBuyerSyncJob', e));
+  });
   console.log(`hostedBuyerSyncJob scheduled: ${schedule}`);
 }
 

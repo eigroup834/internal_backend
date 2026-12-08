@@ -3,6 +3,7 @@ const cron = require('node-cron');
 const { getPool, withRetry } = require('../db');
 const { TABLES } = require('../helper');
 const sql = require('mssql');
+const { notifyCronFailure } = require('../utils/cronFailureAlert');
 
 const SYNC_EVENT_ID = process.env.FINTECH_SYNC_EVENT_ID || 'ef1c18fa-bc80-4aac-bbbf-a28d4429e4d5';
 const SOURCE_NAME = 'FINTECH_DELEGATE';
@@ -326,12 +327,13 @@ if (require.main === module) {
   const task = process.argv.includes('--refresh-status') ? refreshFintechStatuses : runFintechDelegateSync;
   task().then(() => process.exit(0)).catch((e) => { console.error(e.message); process.exit(1); });
 } else {
-  const schedule = process.env.FINTECH_DELEGATE_SYNC_CRON || '*/10 * * * *';
-  cron.schedule(schedule, () => { runFintechDelegateSync().catch(() => {}); });
+  const schedule = process.env.FINTECH_DELEGATE_SYNC_CRON || '*/3 * * * *';
+  cron.schedule(schedule, () => { runFintechDelegateSync().catch((e) => notifyCronFailure('fintechDelegateSyncJob', e)); });
   console.log(`fintechDelegateSyncJob scheduled: ${schedule}`);
  
   runFintechDelegateSync().catch((err) => {
     console.error("fintechDelegateSyncJob startup sync failed:", err.message);
+    notifyCronFailure('fintechDelegateSyncJob (startup)', err);
   });
 }
 

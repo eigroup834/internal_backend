@@ -3,6 +3,7 @@ const cron = require('node-cron');
 const { getPool, withRetry } = require('../db');
 const { TABLES } = require('../helper');
 const sql = require('mssql');
+const { notifyCronFailure } = require('../utils/cronFailureAlert');
 
 const SYNC_EVENT_ID = process.env.VISITOR_REG_SYNC_EVENT_ID || '1ab67612-429d-4636-ab62-55ac991b3b69';
 const SOURCE_NAME = 'VISITOR_REGISTRATION';
@@ -168,6 +169,7 @@ async function fetchBatch(feed, afterId) {
     return { rows: payload.data.map(mapCiSubmission) };
   } catch (err) {
     if (err.name === 'AbortError') throw new Error(`Source API timed out after ${API_TIMEOUT_MS}ms`);
+    if (err.cause) err.message += ` (${err.cause.code || err.cause.message || err.cause})`;
     throw err;
   } finally {
     clearTimeout(timer);
@@ -338,10 +340,10 @@ if (require.main === module) {
   })
     .then(() => process.exit(0)).catch(() => process.exit(1));
 } else {
-  const schedule = process.env.VISITOR_REG_SYNC_CRON || '15 * * * *';
+  const schedule = process.env.VISITOR_REG_SYNC_CRON || '*/3 * * * *';
   cron.schedule(schedule, () => {
-    runVisitorRegSync().catch(() => {});
-    if (WELLNESS_FEED.key) runVisitorRegSync({ wellness: true }).catch(() => {});
+    runVisitorRegSync().catch((e) => notifyCronFailure('visitorRegSyncJob (Convergence India)', e));
+    if (WELLNESS_FEED.key) runVisitorRegSync({ wellness: true }).catch((e) => notifyCronFailure('visitorRegSyncJob (Wellness)', e));
   });
   console.log(`visitorRegSyncJob scheduled: ${schedule}`);
 }

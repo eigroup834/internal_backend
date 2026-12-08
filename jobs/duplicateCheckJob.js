@@ -2,6 +2,7 @@ const cron = require("node-cron");
 const nodemailer = require("nodemailer");
 const { getPool, withRetry } = require("../db");
 const { TABLES } = require("../helper");
+const { notifyCronFailure } = require("../utils/cronFailureAlert");
 
 async function findDuplicates() {
   const pool = await getPool();
@@ -261,6 +262,7 @@ async function runDuplicateCheck() {
     console.log("[DuplicateCheck] Email sent to", process.env.REPORT_EMAIL);
   } catch (err) {
     console.error("[DuplicateCheck] Error:", err.message);
+    notifyCronFailure("duplicateCheckJob", err);
   }
 }
 
