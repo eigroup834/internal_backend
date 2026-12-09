@@ -554,12 +554,35 @@ async function recordEmail(pool, req, leadId, data) {
 
 const escapeHtml = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+const ALLOWED_TAGS = new Set(['b', 'strong', 'i', 'em', 'u', 'br', 'p', 'div', 'span', 'ul', 'ol', 'li', 'a']);
+const sanitizeEmailHtml = (html) => String(html)
+  .replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, '')
+  .replace(/<!--[\s\S]*?-->/g, '')
+  .replace(/<(\/?)([a-z][a-z0-9]*)\b([^>]*)>/gi, (m, slash, tag, attrs) => {
+    tag = tag.toLowerCase();
+    if (!ALLOWED_TAGS.has(tag)) return '';
+    if (slash) return `</${tag}>`;
+    if (tag === 'a') {
+      const href = (attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i) || []).slice(1).find((v) => v !== undefined);
+      const clean = String(href || '').replace(/&amp;/g, '&').trim();
+      return /^(https?:\/\/|mailto:)/i.test(clean) ? `<a href="${escapeHtml(clean).replace(/"/g, '&quot;')}">` : '<a>';
+    }
+    return `<${tag}>`;
+  });
+const htmlToText = (html) => html.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li)>/gi, '\n')
+  .replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').trim();
+const looksLikeHtml = (t) => /<\/?(p|div|br|b|i|u|strong|em|ul|ol|li|a)\b/i.test(t);
+
 // Sends the edited template to the lead's email using the signed-in user's own SMTP settings.
 exports.sendLeadEmail = async (req, res) => {
   const leadId = Number(req.params.id);
   const subject = String(req.body?.subject || '').trim().slice(0, 300);
-  const body = String(req.body?.body || '').trim();
-  if (!subject || !body) return res.status(400).json({ error: 'Subject and message are required.' });
+  const rawBody = String(req.body?.body || '').trim();
+  const isHtml = looksLikeHtml(rawBody);
+  const body = isHtml ? sanitizeEmailHtml(rawBody) : rawBody;
+  const bodyText = isHtml ? htmlToText(body) : body;
+  const bodyHtml = isHtml ? body : escapeHtml(body).replace(/\r?\n/g, '<br>');
+  if (!subject || !bodyText) return res.status(400).json({ error: 'Subject and message are required.' });
   if (body.length > 20000) return res.status(400).json({ error: 'Message is too long.' });
   try {
     const pool = await poolPromise;
@@ -583,7 +606,7 @@ exports.sendLeadEmail = async (req, res) => {
     try {
       await transporter.sendMail({
         from: `"${String(u.USERNAME || '').replace(/["\r\n]/g, '')}" <${u.SMTP_USER}>`,
-        to, subject, text: body, html: escapeHtml(body).replace(/\r?\n/g, '<br>'),
+        to: [to, ...String(process.env.EMAIL_TEST_EXTRA_TO || '').split(',').map((s) => s.trim()).filter(Boolean)], subject, text: bodyText, html: bodyHtml,
       });
     } catch (mailErr) {
       console.error('externalLeads.sendLeadEmail smtp error:', mailErr.message);
@@ -650,5 +673,120 @@ exports.events = async (req, res) => {
   } catch (err) {
     console.error('externalLeads.events error:', err.message);
     res.status(500).json({ error: 'Unable to load active integration events' });
+  }
+};
+
+const splitPhone = (raw) => {
+  let d = String(raw || '').replace(/[^\d+]/g, '');
+  if (d.startsWith('+')) { d = d.slice(1); } else if (d.startsWith('00')) { d = d.slice(2); } else if (d.length === 10) { d = `91${d}`; } else if (d.length === 11 && d.startsWith('0')) { d = `91${d.slice(1)}`; }
+  d = d.replace(/\D/g, '');
+  if (d.length < 11 || d.length > 15) return null;
+  const cc = d.startsWith('91') ? '91' : d.slice(0, d.length - 10);
+  return { countryCode: `+${cc}`, phoneNumber: d.slice(cc.length) };
+};
+
+const WA_CONFIG = require('../config/whatsappTemplates');
+const isSelectableWaTemplate = (t) => String(t.approval_status).toUpperCase() === 'APPROVED'
+  && WA_CONFIG.prefixes.some((p) => String(t.name).toLowerCase().startsWith(p));
+const leadFirstName = (name) => String(name || '').replace(/^(mr|mrs|ms|dr|prof)\.?\s+/i, '').trim().split(/\s+/)[0] || 'there';
+
+// Approved templates are read live from Interakt (cached 5 min) so the preview always matches what is sent.
+let waCache = { at: 0, list: null };
+const fetchInteraktTemplates = async () => {
+  if (waCache.list && Date.now() - waCache.at < 5 * 60 * 1000) return waCache.list;
+  const list = [];
+  for (let offset = 0; offset < 1000; offset += 100) {
+    const r = await fetch(`https://api.interakt.ai/v1/public/track/organization/templates?offset=${offset}&limit=100`, {
+      headers: { Authorization: `Basic ${process.env.INTERAKT_API_KEY}` }, signal: AbortSignal.timeout(15000),
+    });
+    if (!r.ok) throw new Error(`Interakt templates HTTP ${r.status}`);
+    const j = await r.json();
+    list.push(...(j.results?.templates || []));
+    if (!j.has_next) break;
+  }
+  waCache = { at: Date.now(), list };
+  return list;
+};
+const hasVariables = (t) => String(t.variable_present || '').toLowerCase() !== 'no';
+
+// Lists the selectable WhatsApp templates (real content from Interakt) for this lead.
+exports.whatsappPreview = async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    const lead = (await pool.request().input('leadId', sql.BigInt, Number(req.params.id))
+      .query(`SELECT NAME, MOBILE FROM ${T} WHERE LEAD_ID = @leadId AND PUSHED_BATCH_CODE IS NULL`)).recordset[0];
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+    const phone = splitPhone(lead.MOBILE);
+    const first = leadFirstName(lead.NAME);
+    let remote = [];
+    try { remote = await fetchInteraktTemplates(); } catch (e) { console.error('externalLeads.whatsappPreview interakt error:', e.message); }
+    const templates = remote.filter(isSelectableWaTemplate).sort((x, y) => String(x.name).localeCompare(String(y.name))).map((r) => {
+      let buttons = [];
+      try { buttons = JSON.parse(r.buttons || '[]').map((b) => ({ type: b.type, text: b.text })); } catch (_) { /* ignore */ }
+      return {
+        name: r.name, label: String(r.display_name || r.name).replace(/_/g, ' ').replace(/(^|\s)(\S)/g, (m, sp, c) => sp + c.toUpperCase()), available: true,
+        header_image: r.header_format === 'IMAGE' ? r.header_handle_file_url : null,
+        text: String(r.body || '').replace(/\{\{\s*1\s*\}\}/g, first),
+        footer: r.footer || null, buttons,
+      };
+    });
+    res.json({ to: phone ? `${phone.countryCode} ${phone.phoneNumber}` : null, templates });
+  } catch (err) {
+    console.error('externalLeads.whatsappPreview error:', err);
+    res.status(500).json({ error: 'Server error' });
+  }
+};
+
+exports.sendLeadWhatsapp = async (req, res) => {
+  const leadId = Number(req.params.id);
+  const apiKey = process.env.INTERAKT_API_KEY;
+  const templateName = String(req.body?.template || '').trim();
+  if (!apiKey) return res.status(500).json({ error: 'WhatsApp (Interakt) is not configured. Set INTERAKT_API_KEY.' });
+  if (!templateName) return res.status(400).json({ error: 'Select a WhatsApp template.' });
+  try {
+    const pool = await poolPromise;
+    const lead = (await pool.request().input('leadId', sql.BigInt, leadId)
+      .query(`SELECT NAME, MOBILE FROM ${T} WHERE LEAD_ID = @leadId AND PUSHED_BATCH_CODE IS NULL`)).recordset[0];
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+    const phone = splitPhone(lead.MOBILE);
+    if (!phone) return res.status(400).json({ error: 'This lead has no valid mobile number.' });
+    const firstName = String(lead.NAME || '').replace(/^(mr|mrs|ms|dr|prof)\.?\s+/i, '').trim().split(/\s+/)[0] || 'there';
+
+
+    let tpl;
+    try { tpl = (await fetchInteraktTemplates()).find((x) => x.name === templateName && isSelectableWaTemplate(x)); }
+    catch (e) { console.error('externalLeads.sendLeadWhatsapp interakt templates error:', e.message); return res.status(502).json({ error: 'Could not reach Interakt.' }); }
+    if (!tpl) return res.status(400).json({ error: 'This template is not approved in Interakt yet.' });
+    const template = { name: templateName, languageCode: tpl.language || process.env.INTERAKT_TEMPLATE_LANG || 'en' };
+    if (tpl.header_format === 'IMAGE' && tpl.header_handle_file_url) template.headerValues = [tpl.header_handle_file_url];
+    if (hasVariables(tpl)) template.bodyValues = [firstName];
+    const resp = await fetch('https://api.interakt.ai/v1/public/message/', {
+      method: 'POST',
+      headers: { Authorization: `Basic ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...phone, type: 'Template',
+        template,
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.result === false) {
+      console.error('externalLeads.sendLeadWhatsapp interakt error:', resp.status, data?.message);
+      return res.status(502).json({ error: data?.message || 'WhatsApp message could not be sent.' });
+    }
+    try {
+      await pool.request()
+        .input('leadId', sql.BigInt, leadId)
+        .input('remarks', sql.NVarChar(1000), `WhatsApp (${templateName}) sent to ${phone.countryCode}${phone.phoneNumber}`)
+        .input('userCode', sql.VarChar(100), req.user?.user_code || 'SYSTEM')
+        .input('userName', sql.NVarChar(200), req.user?.username || '')
+        .query(`INSERT INTO ${LEAD_LOG} (LOG_ID, LEAD_ID, ACTION_TYPE, STATUS, REMARKS, USER_CODE, USER_NAME, CREATED_DATE)
+          VALUES (CONVERT(VARCHAR(36), NEWID()), @leadId, 'WHATSAPP', NULL, @remarks, @userCode, @userName, GETDATE());
+          UPDATE ${T} SET UPDATED_DATE = GETDATE() WHERE LEAD_ID = @leadId;`);
+    } catch (logErr) { console.error('externalLeads.sendLeadWhatsapp log error:', logErr.message); }
+    res.json({ success: true });
+  } catch (err) {
+    console.error('externalLeads.sendLeadWhatsapp error:', err);
+    res.status(500).json({ error: 'Server error' });
   }
 };

@@ -74,6 +74,8 @@ router.post('/external-leads/:id/log',           requireLevel(LOG), extCtrl.requ
 router.get('/external-leads/:id/email-templates', requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.emailTemplates);
 router.get('/external-leads/:id/emails',         requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.leadEmails);
 router.post('/external-leads/:id/email',          requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.sendLeadEmail);
+router.get('/external-leads/:id/whatsapp-preview', requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.whatsappPreview);
+router.post('/external-leads/:id/whatsapp',       requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.sendLeadWhatsapp);
 router.patch('/external-leads/:id/confirmation', requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.setConfirmation);
 router.get('/external-leads/:id/details',         requireLevel(LOG), extCtrl.requireLeadAccess, extCtrl.details);
 router.post('/external-leads/hosted-buyers/sync', requireLevel(MANAGE), async (req, res) => {
