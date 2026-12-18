@@ -5,6 +5,7 @@ const requireLevel = require('../middleware/requireLevel');
 const uploadExcel = require('../middleware/uploadExcel');
 const ctrl       = require('../controllers/visitorController');
 const extCtrl    = require('../controllers/externalLeadController');
+const commsCtrl  = require('../controllers/contactCommsController');
 
 router.use(auth);
 
@@ -99,6 +100,11 @@ router.get('/followups',                    ctrl.getFollowups);
 
 router.post('/contacts/:contactId/log',     requireLevel(LOG), ctrl.addContactLog);
 router.get('/contacts/:contactId/logs',     ctrl.getContactLogs);
+router.get('/contacts/:contactId/email-templates',  requireLevel(LOG), commsCtrl.requireContactAccess, commsCtrl.emailTemplates);
+router.get('/contacts/:contactId/emails',           requireLevel(LOG), commsCtrl.requireContactAccess, commsCtrl.contactEmails);
+router.post('/contacts/:contactId/email',           requireLevel(LOG), commsCtrl.requireContactAccess, commsCtrl.sendContactEmail);
+router.get('/contacts/:contactId/whatsapp-preview', requireLevel(LOG), commsCtrl.requireContactAccess, commsCtrl.whatsappPreview);
+router.post('/contacts/:contactId/whatsapp',        requireLevel(LOG), commsCtrl.requireContactAccess, commsCtrl.sendContactWhatsapp);
 router.patch('/contacts/:contactId/reclassify', requireLevel(LOG), ctrl.reclassifyContact);
 router.get('/contacts/:contactId/cross-batch-history', requireLevel(LOG), ctrl.getContactCrossBatchHistory);
 

@@ -589,8 +589,11 @@ exports.sendLeadEmail = async (req, res) => {
     const lead = (await pool.request().input('leadId', sql.BigInt, leadId)
       .query(`SELECT EMAIL FROM ${T} WHERE LEAD_ID = @leadId AND PUSHED_BATCH_CODE IS NULL`)).recordset[0];
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
-    const to = String(lead.EMAIL || '').trim();
-    if (!/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(to)) return res.status(400).json({ error: 'This lead has no valid email address.' });
+    const toP = parseAddresses(req.body?.to ?? lead.EMAIL, 1);
+    if (toP.error || !toP.list.length) return res.status(400).json({ error: toP.error || 'A valid recipient email address is required.' });
+    const ccP = parseAddresses(req.body?.cc);
+    if (ccP.error) return res.status(400).json({ error: ccP.error });
+    const to = toP.list[0];
 
     const u = (await pool.request().input('code', sql.VarChar(100), req.user?.user_code)
       .query(`SELECT USERNAME, SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS FROM ${USER} WHERE USER_CODE = @code`)).recordset[0];
@@ -606,7 +609,7 @@ exports.sendLeadEmail = async (req, res) => {
     try {
       await transporter.sendMail({
         from: `"${String(u.USERNAME || '').replace(/["\r\n]/g, '')}" <${u.SMTP_USER}>`,
-        to: [to, ...String(process.env.EMAIL_TEST_EXTRA_TO || '').split(',').map((s) => s.trim()).filter(Boolean)], subject, text: bodyText, html: bodyHtml,
+        to: [to, ...String(process.env.EMAIL_TEST_EXTRA_TO || '').split(',').map((s) => s.trim()).filter(Boolean)], cc: ccP.list.length ? ccP.list : undefined, subject, text: bodyText, html: bodyHtml,
       });
     } catch (mailErr) {
       console.error('externalLeads.sendLeadEmail smtp error:', mailErr.message);
@@ -616,7 +619,7 @@ exports.sendLeadEmail = async (req, res) => {
 
     await pool.request()
       .input('leadId', sql.BigInt, leadId)
-      .input('remarks', sql.NVarChar(1000), `Email sent to ${to} — Subject: ${subject}`.slice(0, 1000))
+      .input('remarks', sql.NVarChar(1000), `Email sent to ${to}${ccP.list.length ? ` (cc ${ccP.list.join(', ')})` : ''} — Subject: ${subject}`.slice(0, 1000))
       .input('userCode', sql.VarChar(100), req.user?.user_code || 'SYSTEM')
       .input('userName', sql.NVarChar(200), req.user?.username || '')
       .query(`INSERT INTO ${LEAD_LOG} (LOG_ID, LEAD_ID, ACTION_TYPE, STATUS, REMARKS, USER_CODE, USER_NAME, CREATED_DATE)
@@ -674,6 +677,15 @@ exports.events = async (req, res) => {
     console.error('externalLeads.events error:', err.message);
     res.status(500).json({ error: 'Unable to load active integration events' });
   }
+};
+
+// "a@x.com, b@y.com" -> { list } or { error } when any address is invalid.
+const EMAIL_RE = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
+const parseAddresses = (raw, max = 10) => {
+  const list = String(raw || '').split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
+  if (list.length > max) return { error: 'Too many email addresses.' };
+  const bad = list.find((a) => !EMAIL_RE.test(a));
+  return bad ? { error: `Invalid email address: ${bad}` } : { list };
 };
 
 const splitPhone = (raw) => {
@@ -789,4 +801,10 @@ exports.sendLeadWhatsapp = async (req, res) => {
     console.error('externalLeads.sendLeadWhatsapp error:', err);
     res.status(500).json({ error: 'Server error' });
   }
+};
+
+// Shared with contactCommsController (email / WhatsApp for batch contacts).
+exports.comms = {
+  escapeHtml, sanitizeEmailHtml, htmlToText, looksLikeHtml,
+  parseAddresses, splitPhone, leadFirstName, fetchInteraktTemplates, isSelectableWaTemplate, hasVariables,
 };
