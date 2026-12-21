@@ -16,11 +16,11 @@ const LOG = `dbo.[${TABLES.VISITOR_CONTACT_LOG}]`;
 const USER = `dbo.[${TABLES.USER}]`;
 const EMAIL_LOG = 'dbo.[VISITOR_CONTACT_EMAIL]';
 
-// Name / mobile / email exactly as the contact list shows them (masked when the company is inactive).
 const CONTACT_SELECT = `
   SELECT c.ASSIGNED_TO_USER_CODE,
     LTRIM(RTRIM(ISNULL(CP.PREFIX,'') + ' ' + ISNULL(CP.FNAME,'') + ' ' + ISNULL(CP.LNAME,''))) AS NAME,
     CASE WHEN CM.ACTIVE = 0 THEN NULL WHEN ISJSON(CP.MOBILE)=1 THEN JSON_VALUE(CP.MOBILE,'$[0].number') ELSE NULL END AS MOBILE,
+    CASE WHEN CM.ACTIVE = 0 THEN NULL WHEN ISJSON(CP.MOBILE)=1 THEN CP.MOBILE ELSE NULL END AS MOBILE_JSON,
     CASE WHEN CM.ACTIVE = 0 THEN NULL WHEN ISJSON(CP.PERSON_EMAIL)=1 THEN JSON_VALUE(CP.PERSON_EMAIL,'$[0]') ELSE NULL END AS EMAIL
   FROM ${BC} c
   LEFT JOIN dbo.[${TABLES.COMP_PERSON}]    CP ON CP.PERSON_CODE  = c.PERSON_CODE
@@ -29,6 +29,23 @@ const CONTACT_SELECT = `
 
 async function loadContact(pool, contactId) {
   return (await pool.request().input('contactId', sql.VarChar(100), contactId).query(CONTACT_SELECT)).recordset[0];
+}
+
+function contactNumbers(contact) {
+  let arr = [];
+  try { arr = JSON.parse(contact.MOBILE_JSON || '[]'); } catch (_) { /* ignore */ }
+  const raw = [contact.MOBILE, ...(Array.isArray(arr) ? arr.map((m) => (m && typeof m === 'object' ? m.number : m)) : [])];
+  const seen = new Set();
+  const out = [];
+  raw.forEach((r) => {
+    const phone = splitPhone(r);
+    if (!phone) return;
+    const key = phone.countryCode + phone.phoneNumber;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ phone, display: `${phone.countryCode} ${phone.phoneNumber}` });
+  });
+  return out.map((n, i) => ({ ...n, label: i === 0 ? 'Primary' : `Alternate${out.length > 2 ? ` ${i}` : ''}` }));
 }
 
 exports.requireContactAccess = async (req, res, next) => {
@@ -180,7 +197,8 @@ exports.sendContactEmail = async (req, res) => {
 
 exports.whatsappPreview = async (req, res) => {
   try {
-    const phone = splitPhone(req.contact.MOBILE);
+    const numbers = contactNumbers(req.contact);
+    const phone = numbers[0]?.phone;
     const first = leadFirstName(req.contact.NAME);
     let remote = [];
     try { remote = await fetchInteraktTemplates(); } catch (e) { console.error('contactComms.whatsappPreview interakt error:', e.message); }
@@ -194,7 +212,11 @@ exports.whatsappPreview = async (req, res) => {
         footer: r.footer || null, buttons,
       };
     });
-    res.json({ to: phone ? `${phone.countryCode} ${phone.phoneNumber}` : null, templates });
+    res.json({
+      to: phone ? `${phone.countryCode} ${phone.phoneNumber}` : null,
+      numbers: numbers.map((n) => ({ value: n.display, label: n.label })),
+      templates,
+    });
   } catch (err) {
     console.error('contactComms.whatsappPreview error:', err);
     res.status(500).json({ error: 'Server error' });
@@ -209,8 +231,13 @@ exports.sendContactWhatsapp = async (req, res) => {
   if (!templateName) return res.status(400).json({ error: 'Select a WhatsApp template.' });
   try {
     const pool = await poolPromise;
-    const phone = splitPhone(req.contact.MOBILE);
-    if (!phone) return res.status(400).json({ error: 'This contact has no valid mobile number.' });
+    const numbers = contactNumbers(req.contact);
+    // Optional: send to a chosen saved number, or to any other valid number the user typed (alternate).
+    const wanted = String(req.body?.mobile || '').trim();
+    const phone = wanted
+      ? (numbers.find((n) => n.display === wanted)?.phone || splitPhone(wanted))
+      : numbers[0]?.phone;
+    if (!phone) return res.status(400).json({ error: wanted ? 'Enter a valid mobile number (with country code if not Indian).' : 'This contact has no valid mobile number.' });
     const firstName = leadFirstName(req.contact.NAME);
 
     let tpl;
