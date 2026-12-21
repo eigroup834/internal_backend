@@ -581,6 +581,56 @@ exports.getMyCreatedBatches = async (req, res) => {
   }
 };
 
+exports.downloadBatchContacts = async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    const batch = (await pool.request().input('id', sql.VarChar(100), req.params.batchId)
+      .query(`SELECT BATCH_NAME, USER_CODE FROM dbo.[${TABLES.VISITOR_BATCH}] WHERE BATCH_CODE = @id`)).recordset[0];
+    if (!batch) return res.status(404).json({ error: 'Batch not found' });
+    if (!hasAccessLevel(req.user, [2, 5]) && batch.USER_CODE !== req.user?.user_code) {
+      return res.status(403).json({ error: 'You can only download batches you created' });
+    }
+
+    const rows = (await pool.request().input('id', sql.VarChar(100), req.params.batchId).query(`
+      SELECT c.PERSON_CODE, c.COMPANY_CODE,
+        LTRIM(RTRIM(ISNULL(CP.PREFIX,'') + ' ' + ISNULL(CP.FNAME,'') + ' ' + ISNULL(CP.LNAME,''))) AS PERSON_NAME,
+        CD.COMPANY_NAME,
+        CASE WHEN ISJSON(CP.DESIG)=1 THEN JSON_VALUE(CP.DESIG,'$[0].value') ELSE CP.DESIG END AS DESIGNATION,
+        u.USERNAME AS ASSIGNED_TO, c.STATUS, c.CREATED_DATE
+      FROM dbo.[${TABLES.VISITOR_BATCH_CONTACT}] c
+      LEFT JOIN dbo.[${TABLES.COMP_PERSON}]     CP ON CP.PERSON_CODE  = c.PERSON_CODE
+      LEFT JOIN dbo.[${TABLES.COMPANY_DETAIL}]  CD ON CD.COMPANY_CODE = c.COMPANY_CODE
+      LEFT JOIN dbo.[${TABLES.USER}]            u  ON u.USER_CODE     = c.ASSIGNED_TO_USER_CODE
+      WHERE c.BATCH_CODE = @id
+      ORDER BY CD.COMPANY_NAME, c.PERSON_CODE`)).recordset;
+
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Batch Contacts');
+    sheet.columns = [
+      { header: 'Person Code', key: 'PERSON_CODE', width: 22 },
+      { header: 'Company Code', key: 'COMPANY_CODE', width: 22 },
+      { header: 'Person Name', key: 'PERSON_NAME', width: 28 },
+      { header: 'Company Name', key: 'COMPANY_NAME', width: 36 },
+      { header: 'Designation', key: 'DESIGNATION', width: 28 },
+      { header: 'Assigned To', key: 'ASSIGNED_TO', width: 20 },
+      { header: 'Status', key: 'STATUS', width: 14 },
+      { header: 'Added On', key: 'CREATED_DATE', width: 20 },
+    ];
+    sheet.getRow(1).font = { bold: true };
+    sheet.views = [{ state: 'frozen', ySplit: 1 }];
+    rows.forEach((r) => sheet.addRow(r));
+
+    const safeName = String(batch.BATCH_NAME || 'batch').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_').slice(0, 80) || 'batch';
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}_contacts.xlsx"`);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    await workbook.xlsx.write(res);
+    res.end();
+  } catch (err) {
+    console.error('downloadBatchContacts error:', err);
+    if (!res.headersSent) res.status(500).json({ error: 'Server error' });
+  }
+};
+
 exports.getBatches = async (req, res) => {
   try {
     const { year, search = '', page = 1, limit = 20 } = req.query;

@@ -29,6 +29,7 @@ router.post('/batches/upload',                  requireLevel(CREATE), uploadExce
 router.get('/batches/mine',                     requireLevel(CREATE), ctrl.getMyCreatedBatches);
 router.get('/batches',                          requireLevel(VIEW), ctrl.getBatches);
 router.get('/batches/:batchId',                 requireLevel(VIEW), ctrl.getBatchDetail);
+router.get('/batches/:batchId/download',        requireLevel([1, 2, 5]), ctrl.downloadBatchContacts);
 router.put('/batches/:batchId/status',          requireLevel(MANAGE), ctrl.updateBatchStatus);
 
 router.get('/batches/:batchId/contacts',        requireLevel(VIEW), ctrl.getBatchContacts);

@@ -3,6 +3,7 @@ const sql = require("mssql");
 const ExcelJS = require('exceljs');
 const { TABLES } = require('../helper');
 const { resolveCompanySize } = require('../utils/companyRank');
+const { hasAccessLevel } = require('../utils/accessLevels');
 
 const generatePersonCode = () => {
   const rawNumber = Date.now() + Math.floor(Math.random() * 1000);
@@ -682,6 +683,51 @@ exports.updateCompanyRemark = async (req, res) => {
   } catch (err) {
     console.error("updateCompanyRemark error:", err);
     res.status(500).json({ success: false, error: "Server error" });
+  }
+};
+
+exports.updateCompanyGroup = async (req, res) => {
+  const { companyCode } = req.params;
+  const groupCode = String(req.body?.groupCode || '').trim();
+  if (!hasAccessLevel(req.user, [1, 2, 3])) {
+    return res.status(403).json({ success: false, message: "You do not have permission to change a company's group" });
+  }
+  try {
+    const pool = await poolPromise;
+    const company = await pool.request().input("COMPANY_CODE", sql.VarChar(50), companyCode)
+      .query(`SELECT 1 FROM dbo.[${TABLES.COMP_MASTER}] WHERE COMPANY_CODE = @COMPANY_CODE`);
+    if (!company.recordset.length) return res.status(404).json({ success: false, message: "Company not found" });
+
+    let groupName = null;
+    if (groupCode) {
+      const g = await pool.request().input("GROUP_CODE", sql.VarChar(50), groupCode)
+        .query(`SELECT GROUP_NAME, ACTIVE FROM dbo.[${TABLES.COMPANY_GROUP}] WHERE GROUP_CODE = @GROUP_CODE`);
+      if (!g.recordset.length) return res.status(400).json({ success: false, message: "Group not found" });
+      if (g.recordset[0].ACTIVE === false || g.recordset[0].ACTIVE === 0) {
+        return res.status(400).json({ success: false, message: "This group is inactive" });
+      }
+      groupName = g.recordset[0].GROUP_NAME;
+    }
+
+    const transaction = new sql.Transaction(pool);
+    await transaction.begin();
+    try {
+      await new sql.Request(transaction).input("COMPANY_CODE", sql.VarChar(50), companyCode)
+        .query(`DELETE FROM dbo.[${TABLES.COMPANY_GROUP_MEMBER}] WHERE COMPANY_CODE = @COMPANY_CODE`);
+      if (groupCode) {
+        await new sql.Request(transaction)
+          .input("COMPANY_CODE", sql.VarChar(50), companyCode)
+          .input("GROUP_CODE", sql.VarChar(50), groupCode)
+          .input("USER_CODE", sql.VarChar(50), req.user?.user_code || null)
+          .query(`INSERT INTO dbo.[${TABLES.COMPANY_GROUP_MEMBER}] (COMPANY_CODE, GROUP_CODE, USER_CODE, CREATED_DATE) VALUES (@COMPANY_CODE, @GROUP_CODE, @USER_CODE, GETDATE())`);
+      }
+      await transaction.commit();
+    } catch (e) { await transaction.rollback().catch(() => {}); throw e; }
+
+    res.json({ success: true, groupCode: groupCode || null, groupName });
+  } catch (err) {
+    console.error("updateCompanyGroup error:", err);
+    res.status(500).json({ success: false, message: "Server error" });
   }
 };
 

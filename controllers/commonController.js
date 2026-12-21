@@ -1112,6 +1112,42 @@ exports.getGroups = async (req, res) => {
   }
 };
 
+exports.getGroupCompanies = async (req, res) => {
+  try {
+    const { groupCode } = req.params;
+    const { search = "", page = 1, limit = 10 } = req.query;
+    const limitNum = Math.min(Math.max(parseInt(limit) || 10, 1), 100);
+    const offset = (Math.max(parseInt(page) || 1, 1) - 1) * limitNum;
+    const pool = await poolPromise;
+
+    const group = (await pool.request().input("GROUP_CODE", sql.VarChar(50), groupCode)
+      .query(`SELECT GROUP_CODE, GROUP_NAME FROM dbo.[${TABLES.COMPANY_GROUP}] WHERE GROUP_CODE = @GROUP_CODE`)).recordset[0];
+    if (!group) return res.status(404).json({ error: "Group not found" });
+
+    const from = `FROM dbo.[${TABLES.COMPANY_GROUP_MEMBER}] gm
+      JOIN dbo.[${TABLES.COMPANY_DETAIL}] cd ON cd.COMPANY_CODE = gm.COMPANY_CODE
+      LEFT JOIN dbo.[${TABLES.COMP_MASTER}] cm ON cm.COMPANY_CODE = gm.COMPANY_CODE
+      WHERE gm.GROUP_CODE = @GROUP_CODE
+        AND (@search = '' OR cd.COMPANY_NAME LIKE '%' + @search + '%' OR cd.COMPANY_CODE LIKE '%' + @search + '%')`;
+    const bind = (r) => r.input("GROUP_CODE", sql.VarChar(50), groupCode).input("search", sql.NVarChar(100), String(search).trim());
+
+    const [rows, count] = await Promise.all([
+      bind(pool.request()).input("offset", sql.Int, offset).input("limit", sql.Int, limitNum).query(`
+        SELECT cd.COMPANY_CODE, cd.COMPANY_NAME, cd.DIVISION, cd.CITY, cd.STATE, cd.COUNTRY,
+               cm.COMP_SIZE, gm.CREATED_DATE AS MAPPED_DATE, gm.USER_CODE AS MAPPED_BY
+        ${from}
+        ORDER BY cd.COMPANY_NAME, cd.COMPANY_CODE
+        OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY`),
+      bind(pool.request()).query(`SELECT COUNT(*) AS total ${from}`),
+    ]);
+
+    res.json({ group, data: rows.recordset, total: count.recordset[0].total });
+  } catch (err) {
+    console.error("getGroupCompanies error:", err);
+    res.status(500).json({ error: "Server error" });
+  }
+};
+
 exports.addGroup = async (req, res) => {
   try {
     const { GROUP_NAME, ACTIVE, usercode } = req.body;

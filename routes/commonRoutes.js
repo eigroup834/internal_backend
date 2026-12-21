@@ -29,6 +29,7 @@ router.put('/tags/:tagCode', authenticateToken, commonController.updateTag);
 router.get('/tags/:tagCode/records', authenticateToken, commonController.getTagRecords);
 
 router.get('/groups', authenticateToken, commonController.getGroups);
+router.get('/groups/:groupCode/companies', authenticateToken, commonController.getGroupCompanies);
 router.post('/addGroup', authenticateToken, commonController.addGroup);
 router.put('/groups/:groupCode', authenticateToken, commonController.updateGroup);
 router.delete('/groups/:groupCode', authenticateToken, commonController.deleteGroup);
