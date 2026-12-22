@@ -1820,6 +1820,7 @@ exports.getPersonList = async (req, res) => {
       "DESIG",
       "DEPT",
       "HISTORY_COUNT",
+      "LAST_UPDATED",
     ]);
 
     const safeSortBy = sortableColumns.has(sortBy)
@@ -1831,7 +1832,9 @@ exports.getPersonList = async (req, res) => {
 
      const aggregateSortColumns = new Set(["HISTORY_COUNT"]);
 
-    const orderByExpr = aggregateSortColumns.has(safeSortBy)
+    const orderByExpr = safeSortBy === "LAST_UPDATED"
+      ? `COALESCE(p.UPDATED_DATE, p.CREATED_DATE) ${safeSortOrder}, p.PERSON_CODE ASC`
+      : aggregateSortColumns.has(safeSortBy)
       ? `[${safeSortBy}] ${safeSortOrder}`
       : `p.[${safeSortBy}] ${safeSortOrder}`;
 
