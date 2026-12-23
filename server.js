@@ -20,6 +20,7 @@ if (process.env.DISABLE_BACKGROUND_SYNCS !== '1') {
   require('./jobs/visitorRegSyncJob');
   require('./jobs/fintechDelegateSyncJob');
   require('./jobs/hostedBuyerSyncJob');
+  require('./jobs/businessMatchingSyncJob');
 } else {
   console.log('Background imports disabled for this server process.');
 }

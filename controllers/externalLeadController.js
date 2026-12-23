@@ -10,7 +10,7 @@ const LEAD_LOG = `dbo.[${TABLES.VISITOR_EXTERNAL_LEAD_LOG}]`;
 const FINTECH_EVENT_ID = process.env.FINTECH_SYNC_EVENT_ID || 'ef1c18fa-bc80-4aac-bbbf-a28d4429e4d5';
 
 const FINTECH_SOURCES = "('FINTECH_DELEGATE', 'FINTECH_REGISTRATION')";
-const SOURCES = ['POST_SHOW_SALES', 'VISITOR_REGISTRATION', 'EXHIBITOR_TURNED_VISITOR', 'FINTECH_DELEGATE', 'HOSTED_BUYER'];
+const SOURCES = ['POST_SHOW_SALES', 'VISITOR_REGISTRATION', 'EXHIBITOR_TURNED_VISITOR', 'FINTECH_DELEGATE', 'HOSTED_BUYER', 'BUSINESS_MATCHING'];
 const CATEGORIES = ['VISITOR', 'DELEGATE', 'PAID_DELEGATE', 'SPEAKER', 'BUYER', 'SPONSOR'];
 const INVALID_CATEGORY = 'INVALID';
 
@@ -95,7 +95,7 @@ exports.list = async (req, res) => {
     }
 
     let sourceFilter = null;
-    if (source && SOURCES.includes(source)) {
+    if (source && (SOURCES.includes(source) || /^[A-Z][A-Z0-9_]{1,39}$/.test(source))) {
       request.input('source', sql.VarChar(40), source);
       sourceFilter = source === 'FINTECH_DELEGATE' ? `l.SOURCE_NAME IN ${FINTECH_SOURCES}` : 'l.SOURCE_NAME = @source';
     }
